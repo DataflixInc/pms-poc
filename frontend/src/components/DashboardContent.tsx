@@ -277,7 +277,7 @@ const DashboardContent: React.FC = () => {
           <div className="my-assessments-table">
             <div className="my-assessments-row my-assessments-row-header">
               <span>Review Period</span>
-              <span>Status</span>
+              <span>Self Review</span>
               <span>Manager Review</span>
               <span>HR Review</span>
               <span>Action</span>
@@ -289,7 +289,7 @@ const DashboardContent: React.FC = () => {
                   <span className="my-assessments-period-label">{formatReviewPeriod(period.label)}</span>
                 </span>
                 <span className="my-assessments-cell">
-                  <span className="my-assessments-mobile-label">Status</span>
+                  <span className="my-assessments-mobile-label">Self Review</span>
                   <span className={`self-assessment-status-badge self-assessment-status-${period.colorVariant}`}>
                     <span className="self-assessment-status-dot" />
                     {period.badgeText}

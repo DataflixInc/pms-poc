@@ -1,8 +1,10 @@
 import asyncio
 import logging
+import math
 import os
 import re
 import time
+from collections import deque
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
@@ -15,7 +17,7 @@ from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from azure.cosmos.exceptions import CosmosAccessConditionFailedError
 
 import email_service
@@ -55,7 +57,17 @@ from assesment_form import (
 )
 from cosmos_client import lifespan, refresh_templates_cache_if_stale
 
-app = FastAPI(lifespan=lifespan)
+# The interactive API docs (/docs, /redoc) and the machine-readable endpoint
+# list (/openapi.json) are a map of every endpoint for anyone who finds them,
+# so they're off unless ENABLE_API_DOCS=true — set that locally, never in
+# production.
+_API_DOCS_ENABLED = os.environ.get("ENABLE_API_DOCS", "").strip().lower() == "true"
+app = FastAPI(
+    lifespan=lifespan,
+    docs_url="/docs" if _API_DOCS_ENABLED else None,
+    redoc_url="/redoc" if _API_DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if _API_DOCS_ENABLED else None,
+)
 
 
 # HR can edit form questions at runtime (see /api/hr/forms below), so the
@@ -130,13 +142,18 @@ OVERALL_REVIEW_TEMPLATE_ID = 1004
 # question itself (option_points / max_points, set by HR on the Forms page),
 # never in code; the Overall Score is simply Manager points + HR points.
 SCORED_TEMPLATE_IDS = (MANAGER_EVALUATION_TEMPLATE_ID, HR_EVALUATION_TEMPLATE_ID)
+# Highest weightage one question may carry: a single-choice question's best
+# option, or a slider's max_points (checked in _build_question).
+MAX_QUESTION_WEIGHTAGE = 20
 
 # The only signal today that a dataflix_users row gets HR-level access —
 # there's no dedicated role/is_hr column, so this reuses the existing
 # `designation` value (confirmed against real data: it's the job-title
 # column, not `department`, that holds "Senior Human Resource Executive").
 # Chief Delivery Officer is included by request, to get the identical view.
-HR_DESIGNATIONS = {"Senior Human Resource Executive", "Chief Delivery Officer"}
+# Keep CDO_DESIGNATION in this set: every HR page/endpoint checks is_hr, so
+# without it the CDO gets plain employee access.
+HR_DESIGNATIONS = {"Senior Human Resource Executive", "Human Resource Executive", "Chief Delivery Officer"}
 # CDO gets one extra ability beyond regular HR: final approval of the Overall
 # Review, after the HR Evaluation is submitted (see submit_form below).
 CDO_DESIGNATION = "Chief Delivery Officer"
@@ -184,8 +201,10 @@ def _question_points(question, answer) -> Optional[float]:
             value = float(answer)
         except (TypeError, ValueError):
             return None
-        lo = float(question.get("min", 0) or 0)
-        hi = float(question.get("max", 10) or 10)
+        # Default only when min/max is missing — a stored 0 is a real bound
+        # (e.g. a -10..0 slider). Mirrors `?? 0` / `?? 10` in ratingSummary.ts.
+        lo = float(0 if question.get("min") is None else question["min"])
+        hi = float(10 if question.get("max") is None else question["max"])
         if hi <= lo:
             return None
         fraction = min(max((value - lo) / (hi - lo), 0.0), 1.0)
@@ -444,7 +463,81 @@ class UpdateEmployeeRequest(BaseModel):
     manager_employee_id: Optional[str] = None
 
 
-def _get_current_user(authorization: Optional[str]) -> Dict[str, Any]:
+# --- Rate limiting -----------------------------------------------------------
+# Simple in-memory sliding window (per worker process), no extra dependency.
+# Sign-ins are limited per client IP; authenticated API calls per user. The
+# limits are generous for normal use (an office signing in together shares
+# one IP) and only meant to blunt scripted abuse. RATE_LIMIT_ENABLED=false
+# turns it off (the load test does this — it drives many users from one IP).
+RATE_LIMIT_ENABLED = os.environ.get("RATE_LIMIT_ENABLED", "true").strip().lower() != "false"
+LOGIN_RATE_LIMIT_PER_MINUTE = int(os.environ.get("LOGIN_RATE_LIMIT_PER_MINUTE", "120"))
+USER_RATE_LIMIT_PER_MINUTE = int(os.environ.get("USER_RATE_LIMIT_PER_MINUTE", "600"))
+_RATE_WINDOW_SECONDS = 60
+_rate_buckets: Dict[str, deque] = {}
+
+
+def _enforce_rate_limit(key: str, limit: int) -> None:
+    if not RATE_LIMIT_ENABLED:
+        return
+    now = time.monotonic()
+    # Keep memory bounded: occasionally drop buckets with no recent requests.
+    if len(_rate_buckets) > 10_000:
+        for stale in [k for k, q in _rate_buckets.items() if not q or now - q[-1] >= _RATE_WINDOW_SECONDS]:
+            del _rate_buckets[stale]
+    bucket = _rate_buckets.setdefault(key, deque())
+    while bucket and now - bucket[0] >= _RATE_WINDOW_SECONDS:
+        bucket.popleft()
+    if len(bucket) >= limit:
+        retry_after = max(1, int(_RATE_WINDOW_SECONDS - (now - bucket[0])) + 1)
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Please wait a moment and try again.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    bucket.append(now)
+
+
+def _client_ip(request: Request) -> str:
+    # On Azure App Service the platform's front end appends the real client
+    # address as the LAST X-Forwarded-For entry (anything earlier came from
+    # the client and can be forged), sometimes with a ":port" suffix.
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        last = forwarded.split(",")[-1].strip()
+        if last.startswith("["):  # [IPv6]:port
+            return last[1:].split("]", 1)[0]
+        if last.count(":") == 1:  # IPv4:port
+            return last.split(":", 1)[0]
+        return last
+    return request.client.host if request.client else "unknown"
+
+
+# --- Current user --------------------------------------------------------------
+# The token proves WHO the caller is; WHAT they may do (HR / CDO) is read from
+# the database on every request, so a role change or deleted account takes
+# effect right away instead of when the token next renews. Lookups are cached
+# briefly to avoid a database query on every single request; HR's own employee
+# edits clear the cache immediately (see _invalidate_user_cache).
+USER_CACHE_SECONDS = float(os.environ.get("USER_CACHE_SECONDS", "30"))
+_user_cache: Dict[str, Any] = {}
+
+
+def _invalidate_user_cache() -> None:
+    _user_cache.clear()
+
+
+async def _lookup_user_cached(users_container, email: str):
+    key = email.lower()
+    now = time.monotonic()
+    cached = _user_cache.get(key)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+    user = await fetch_user_by_email(users_container, email)
+    _user_cache[key] = (now + USER_CACHE_SECONDS, user)
+    return user
+
+
+async def _get_current_user(request: Request, authorization: Optional[str]) -> Dict[str, Any]:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
 
@@ -454,21 +547,35 @@ def _get_current_user(authorization: Optional[str]) -> Dict[str, Any]:
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
 
+    email = payload.get("email")
+    if not email:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+    _enforce_rate_limit(f"user:{email.lower()}", USER_RATE_LIMIT_PER_MINUTE)
+
+    user = await _lookup_user_cached(request.app.state.users_container, email)
+    if user is None:
+        # Deleted from PMS since the token was issued. 401 (not 403) so the
+        # frontend tries to renew — which fails for a deleted account — and
+        # then sends them to the login page.
+        raise HTTPException(status_code=401, detail="This account no longer has access to PMS.")
+
+    designation = user.designation or ""
     return {
-        "email": payload["email"],
-        "name": payload["name"],
-        "is_hr": bool(payload.get("is_hr", False)),
-        "is_cdo": bool(payload.get("is_cdo", False)),
+        "email": email,
+        "name": user.name or payload.get("name", ""),
+        "is_hr": designation in HR_DESIGNATIONS,
+        "is_cdo": designation == CDO_DESIGNATION,
     }
 
 
-# Session length is now controlled solely by the frontend's 1-hour inactivity
-# timeout (see sessionTimeout.ts), not by a token expiry — but the frontend's
-# own JWT validation (jwtUtils.ts) treats a token with no `exp` claim at all
-# as invalid, not as "never expires", so `exp` can't simply be omitted. A
-# 10-year expiry is the practical equivalent of "no cap": it satisfies that
-# validation while never actually being the thing that ends a session.
-TOKEN_LIFETIME_SECONDS = 10 * 365 * 24 * 60 * 60
+# Tokens expire after 1 hour, matching the frontend's inactivity timeout
+# (sessionTimeout.ts). An active user never notices: the frontend renews the
+# token in the background by sending a fresh Microsoft ID token back to
+# /login/microsoft (see ApiService.refreshAuthToken). Each renewal re-reads the
+# user from the database, so a role change or deleted account takes effect
+# within the hour, and a leaked token is useless after at most an hour.
+TOKEN_LIFETIME_SECONDS = 60 * 60
 
 
 def _issue_token(
@@ -547,6 +654,7 @@ def _verify_microsoft_id_token(id_token: str) -> dict:
 
 @app.post("/login/microsoft")
 async def login_microsoft(payload: MicrosoftLoginRequest, request: Request):
+    _enforce_rate_limit(f"login:{_client_ip(request)}", LOGIN_RATE_LIMIT_PER_MINUTE)
     if _microsoft_jwks_client is None or not AZURE_CLIENT_ID:
         return {
             "success": False,
@@ -727,7 +835,7 @@ async def get_my_profile(request: Request, authorization: Optional[str] = Header
     # manager_evaluation/hr_evaluation) so both callers can share the exact
     # same period-matching logic already written for HR's pages, just against
     # a single employee instead of the whole roster.
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     users_container = request.app.state.users_container
     submissions_container = request.app.state.submissions_container
     drafts_container = request.app.state.drafts_container
@@ -852,7 +960,7 @@ async def get_submission(
     review_period_id: Optional[str] = None,
     authorization: Optional[str] = Header(default=None),
 ):
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     users_container = request.app.state.users_container
     submissions_container = request.app.state.submissions_container
 
@@ -894,7 +1002,7 @@ async def get_form_with_submission(
     # halves of the same picture every single time. One response covers both.
     # get_form/get_submission above are left in place for any caller that
     # only ever needs one half.
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     users_container = request.app.state.users_container
     submissions_container = request.app.state.submissions_container
     drafts_container = request.app.state.drafts_container
@@ -950,6 +1058,49 @@ async def get_form_with_submission(
     return {"template": template, "submission": submission}
 
 
+def _authorize_form_write(
+    request: Request, template_id: int, user: Dict[str, Any], employee_id: Optional[str], verb: str
+) -> None:
+    # Who may write (submit OR draft) each form — shared by submit_form and
+    # save_draft so the two can never drift apart. Drafts need the exact same
+    # rules as submissions: a draft is pre-filled into the form for whoever
+    # opens it next, so anyone allowed to save one could put words in the
+    # real reviewer's mouth (or overwrite their in-progress draft). `verb`
+    # ("submitted"/"drafted") only shapes the error messages. Checked before
+    # touching the DB at all. Manager Review's manager-relationship check
+    # happens next, in _resolve_target_employee (require_manager_relationship).
+    if template_id not in request.app.state.templates_cache:
+        raise HTTPException(status_code=404, detail=f"No form found for template_id: {template_id}")
+
+    # Self Review is always about the caller — there's no legitimate "fill
+    # this out for someone else" case, so nobody (HR included) may write one
+    # on another employee's behalf.
+    if template_id == SELF_EVALUATION_TEMPLATE_ID and employee_id is not None:
+        raise HTTPException(status_code=403, detail=f"Self Review can only be {verb} for yourself.")
+
+    # Manager Review is always about someone else — the mirror image of Self
+    # Review — and must go through the real manager-relationship check even
+    # for an HR/CDO caller, not the blanket "HR can act on any employee"
+    # shortcut that's correct for HR Review.
+    if template_id == MANAGER_EVALUATION_TEMPLATE_ID and employee_id is None:
+        raise HTTPException(status_code=403, detail=f"Manager Review must be {verb} for a specific employee.")
+
+    # HR Evaluation is never self-service — only HR writes it, always about a
+    # specific employee. The CDO shares HR's is_hr flag (see HR_DESIGNATIONS)
+    # so they can view this tab, but gets read-only access, mirrored
+    # client-side by canEditHR in HREvaluationTab.tsx.
+    if template_id == HR_EVALUATION_TEMPLATE_ID and not (
+        user.get("is_hr") and not user.get("is_cdo") and employee_id is not None
+    ):
+        raise HTTPException(status_code=403, detail="Only HR can write an HR Evaluation, for a specific employee.")
+
+    # Overall Review is CDO-only — stricter than HR Evaluation (is_hr also
+    # covers regular HR designations; is_cdo does not) — and always about a
+    # specific employee.
+    if template_id == OVERALL_REVIEW_TEMPLATE_ID and not (user.get("is_cdo") and employee_id is not None):
+        raise HTTPException(status_code=403, detail="Only the CDO can approve the Overall Review, for a specific employee.")
+
+
 @app.put("/api/forms/{template_id}/draft")
 async def save_draft(
     template_id: int,
@@ -959,22 +1110,19 @@ async def save_draft(
     authorization: Optional[str] = Header(default=None),
 ):
     # Best-effort autosave, addressed exactly like the submission it'll
-    # eventually become (same _resolve_target_employee resolution submit_form
-    # uses) — no workflow gates here, since a draft has no side effects
-    # (no notifications, no approval logic, nothing else reads it except the
-    # same person resuming this same form).
-    user = _get_current_user(authorization)
-    # Same rule as submit_form: a Self Review is only ever the employee's own
-    # words, so nobody (HR included) may draft one on someone else's behalf —
-    # otherwise opening another employee's Self Review would autosave over
-    # their in-progress draft.
-    if template_id == SELF_EVALUATION_TEMPLATE_ID and employee_id is not None:
-        raise HTTPException(status_code=403, detail="Self Review can only be drafted for yourself.")
+    # eventually become: same write permissions (_authorize_form_write) and
+    # same target resolution as submit_form. No workflow gates beyond that,
+    # since a draft has no side effects (no notifications, no approval logic).
+    user = await _get_current_user(request, authorization)
+    _authorize_form_write(request, template_id, user, employee_id, "drafted")
     users_container = request.app.state.users_container
     submissions_container = request.app.state.submissions_container
     drafts_container = request.app.state.drafts_container
 
-    target = await _resolve_target_employee(users_container, user, employee_id)
+    target = await _resolve_target_employee(
+        users_container, user, employee_id,
+        require_manager_relationship=(template_id == MANAGER_EVALUATION_TEMPLATE_ID),
+    )
     if await _is_period_locked(submissions_container, target["email"]):
         raise HTTPException(status_code=409, detail=PERIOD_LOCKED_DETAIL)
     review_period_id = _review_period_id_for_template(template_id)
@@ -1049,40 +1197,8 @@ async def submit_form(
     employee_id: Optional[str] = None,
     authorization: Optional[str] = Header(default=None),
 ):
-    user = _get_current_user(authorization)
-
-    # HR Evaluation is never self-service — only HR submits it, and always
-    # about a specific employee (there's no "fill out my own HR Evaluation"
-    # concept, unlike Self Assessment). The CDO shares HR's is_hr flag (see
-    # HR_DESIGNATIONS above) so they can view this tab, but they're
-    # deliberately excluded here — CDO gets read-only access to HR Evaluation,
-    # mirrored client-side by canEditHR in HREvaluationTab.tsx, so this isn't
-    # just a client-side check. Checked before touching the DB at all.
-    if template_id == HR_EVALUATION_TEMPLATE_ID and not (
-        user.get("is_hr") and not user.get("is_cdo") and employee_id is not None
-    ):
-        raise HTTPException(status_code=403, detail="Only HR can submit an HR Evaluation, for a specific employee.")
-
-    # Overall Review approval is CDO-only — stricter than HR Evaluation
-    # (is_hr also covers regular HR designations; is_cdo does not), and
-    # always about a specific employee, same reasoning as above.
-    if template_id == OVERALL_REVIEW_TEMPLATE_ID and not (user.get("is_cdo") and employee_id is not None):
-        raise HTTPException(status_code=403, detail="Only the CDO can approve the Overall Review, for a specific employee.")
-
-    # Self Review is always about the caller — unlike Manager/HR Review,
-    # there's no legitimate "fill this out for someone else" case for it, so
-    # unlike those two (handled generically by _resolve_target_employee)
-    # this one is rejected outright rather than resolved.
-    if template_id == SELF_EVALUATION_TEMPLATE_ID and employee_id is not None:
-        raise HTTPException(status_code=403, detail="Self Review can only be submitted for yourself.")
-
-    # Manager Review is always about someone else — the mirror image of Self
-    # Review above — and must go through the real manager-relationship check
-    # even for an HR/CDO caller (see require_manager_relationship on
-    # _resolve_target_employee below), not the blanket "HR can act on any
-    # employee" shortcut that's correct for HR Review.
-    if template_id == MANAGER_EVALUATION_TEMPLATE_ID and employee_id is None:
-        raise HTTPException(status_code=403, detail="Manager Review must be submitted for a specific employee.")
+    user = await _get_current_user(request, authorization)
+    _authorize_form_write(request, template_id, user, employee_id, "submitted")
 
     users_container = request.app.state.users_container
     submissions_container = request.app.state.submissions_container
@@ -1224,7 +1340,7 @@ async def set_form_approval(
     # template with an approve/reject workflow today. is_hr already covers
     # the CDO designation (see HR_DESIGNATIONS above), so no separate is_cdo
     # check is needed to let the CDO act here too.
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     if template_id != MANAGER_EVALUATION_TEMPLATE_ID:
         raise HTTPException(status_code=404, detail="Approval is not supported for this form.")
     if not user.get("is_hr"):
@@ -1306,7 +1422,7 @@ async def get_manager_team(request: Request, authorization: Optional[str] = Head
     # exact same `team`-array shape those two calls already produced, so
     # callers only need to stop making the second request rather than
     # restructure how they consume the response.
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     users_container = request.app.state.users_container
     submissions_container = request.app.state.submissions_container
     drafts_container = request.app.state.drafts_container
@@ -1474,7 +1590,7 @@ async def get_hr_employees(
     # access via GET /api/forms/{template_id}/full?employee_id=... (is_hr resolves any
     # employee_id there too), so this doesn't expose any data category that wasn't already
     # reachable one employee at a time — it just lets CDO browse the same list HR sees.
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     if not user["is_hr"]:
         raise HTTPException(status_code=403, detail="HR access required.")
 
@@ -1626,7 +1742,7 @@ async def get_hr_employees(
 
 @app.post("/api/hr/employees")
 async def create_employee(payload: CreateEmployeeRequest, request: Request, authorization: Optional[str] = Header(default=None)):
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     if not user["is_hr"] or user["is_cdo"]:
         raise HTTPException(status_code=403, detail="HR access required.")
 
@@ -1659,6 +1775,7 @@ async def create_employee(payload: CreateEmployeeRequest, request: Request, auth
         payload.location,
         assigned_employees,
     )
+    _invalidate_user_cache()
     return {"success": True, "message": "Employee created successfully"}
 
 
@@ -1669,7 +1786,7 @@ async def update_employee_endpoint(
     request: Request,
     authorization: Optional[str] = Header(default=None),
 ):
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     if not user["is_hr"] or user["is_cdo"]:
         raise HTTPException(status_code=403, detail="HR access required.")
 
@@ -1707,12 +1824,16 @@ async def update_employee_endpoint(
         payload.location,
         assigned_employees,
     )
+    # A designation change grants/revokes HR access on the person's very next
+    # request (on this server instance; others pick it up within
+    # USER_CACHE_SECONDS).
+    _invalidate_user_cache()
     return {"success": True, "message": "Employee updated successfully"}
 
 
 @app.delete("/api/hr/employees/{employee_id}")
 async def delete_employee_endpoint(employee_id: str, request: Request, authorization: Optional[str] = Header(default=None)):
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     if not user["is_hr"] or user["is_cdo"]:
         raise HTTPException(status_code=403, detail="HR access required.")
 
@@ -1734,6 +1855,7 @@ async def delete_employee_endpoint(employee_id: str, request: Request, authoriza
         await update_assigned_employees(users_container, report.employee_id, remaining if remaining else None)
 
     await delete_employee(users_container, employee_id)
+    _invalidate_user_cache()
     return {"success": True, "message": "Employee deleted successfully"}
 
 
@@ -1749,6 +1871,19 @@ EDITABLE_TEMPLATE_IDS = (
     HR_EVALUATION_TEMPLATE_ID,
     OVERALL_REVIEW_TEMPLATE_ID,
 )
+
+# How many months each form stays open after its review period closes —
+# defaults from the requirements doc (§4 Review Period and Calendar Rules),
+# used until HR sets a form's own value on the Forms page (stored on the
+# template document as fill_window_months). Shown on the Forms page only:
+# not enforced yet — submissions still go to the current period.
+DEFAULT_FILL_WINDOW_MONTHS = {
+    SELF_EVALUATION_TEMPLATE_ID: 1,
+    MANAGER_EVALUATION_TEMPLATE_ID: 2,
+    HR_EVALUATION_TEMPLATE_ID: 2,
+    OVERALL_REVIEW_TEMPLATE_ID: 2,
+}
+MAX_FILL_WINDOW_MONTHS = 6
 
 # Questions the app finds by their exact wording — auto-filled on the forms
 # (see AUTO_FILLED_QUESTION_TEXTS in selfassesment.tsx/ManagerEvaluation.tsx)
@@ -1855,6 +1990,8 @@ def _build_question(payload: FormQuestionRequest, base: Optional[dict] = None) -
         lo = 0 if payload.min is None else payload.min
         hi = 10 if payload.max is None else payload.max
         step = 1 if payload.step is None else payload.step
+        if not all(math.isfinite(value) for value in (lo, hi, step)):
+            raise HTTPException(status_code=400, detail="Slider min, max and step must be numbers.")
         if hi <= lo:
             raise HTTPException(status_code=400, detail="Slider max must be greater than min.")
         if step <= 0:
@@ -1867,8 +2004,13 @@ def _build_question(payload: FormQuestionRequest, base: Optional[dict] = None) -
         options = question["options"]
         if set(payload.option_points) != set(options):
             raise HTTPException(status_code=400, detail="Give points for every option, and only for the options listed.")
-        if any(points < 0 or points > 100 for points in payload.option_points.values()):
-            raise HTTPException(status_code=400, detail="Points must be between 0 and 100.")
+        # isfinite first: NaN fails every comparison, so the range check alone
+        # would let it through.
+        if any(
+            not math.isfinite(points) or points < 0 or points > MAX_QUESTION_WEIGHTAGE
+            for points in payload.option_points.values()
+        ):
+            raise HTTPException(status_code=400, detail=f"Points must be between 0 and {MAX_QUESTION_WEIGHTAGE}.")
         # The standard rating scale must earn more at each step up:
         # Does not meet < Meets < Outstanding.
         rating_scale = ("Does not meet", "Meets", "Outstanding")
@@ -1878,8 +2020,10 @@ def _build_question(payload: FormQuestionRequest, base: Optional[dict] = None) -
                 raise HTTPException(status_code=400, detail="Points must increase: Does not meet < Meets < Outstanding.")
         question["option_points"] = {option: payload.option_points[option] for option in options}
     elif payload.type == "slider" and payload.max_points is not None:
-        if not 0 < payload.max_points <= 100:
-            raise HTTPException(status_code=400, detail="Max points must be greater than 0 and at most 100.")
+        if not 0 < payload.max_points <= MAX_QUESTION_WEIGHTAGE:
+            raise HTTPException(
+                status_code=400, detail=f"Max points must be greater than 0 and at most {MAX_QUESTION_WEIGHTAGE}."
+            )
         question["max_points"] = payload.max_points
     return question
 
@@ -1898,6 +2042,9 @@ def _form_editor_response(document: dict) -> Dict[str, Any]:
         "template_id": document["template_id"],
         "title": document.get("title"),
         "header_title": document.get("header_title"),
+        "fill_window_months": document.get(
+            "fill_window_months", DEFAULT_FILL_WINDOW_MONTHS.get(document["template_id"])
+        ),
         "questions": questions,
     }
 
@@ -1911,19 +2058,27 @@ async def _load_editable_template(request: Request, template_id: int) -> dict:
     return _ensure_stable_question_numbers(document)
 
 
-async def _save_template(request: Request, document: dict) -> Dict[str, Any]:
+async def _replace_template(request: Request, document: dict) -> dict:
+    # Etag-guarded write of a form plus this worker's cache update — shared by
+    # question edits (_save_template, which then re-scores) and form settings
+    # such as the filling window (which never affect scores).
     try:
         saved = await replace_template_document(request.app.state.templates_container, document)
     except CosmosAccessConditionFailedError:
         # Another HR user saved this form after we read it — refuse rather
-        # than overwrite their change (or hand out a duplicate question
-        # number). The page reloads the form and the user can retry.
+        # than overwrite their change. The page reloads the form and the user
+        # can retry.
         raise HTTPException(
             status_code=409, detail="This form was just changed by someone else. Reload it and try again."
         )
     # This worker sees the change immediately; others within
     # TEMPLATES_CACHE_MAX_AGE_SECONDS (see refresh_templates_cache_if_stale).
     request.app.state.templates_cache[saved["template_id"]] = saved
+    return saved
+
+
+async def _save_template(request: Request, document: dict) -> Dict[str, Any]:
+    saved = await _replace_template(request, document)
     if saved["template_id"] in SCORED_TEMPLATE_IDS:
         # The form itself has saved; a failure re-scoring is logged, not
         # raised, and the next save of this form retries every open review.
@@ -1962,7 +2117,7 @@ async def get_rescore_preview(template_id: int, request: Request, authorization:
     # Counts for the Forms page's warning before a points change is saved:
     # "Changing points will re-score N open reviews. M approved reviews keep
     # their current scores."
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     _require_hr_editor(user)
     if template_id not in SCORED_TEMPLATE_IDS:
         return {"open": 0, "locked": 0}
@@ -1979,9 +2134,29 @@ def _find_question(document: dict, question_number: int) -> dict:
     raise HTTPException(status_code=404, detail="Question not found.")
 
 
+class FormSettingsRequest(BaseModel):
+    fill_window_months: int = Field(ge=1, le=MAX_FILL_WINDOW_MONTHS)
+
+
+@app.put("/api/hr/forms/{template_id}/settings")
+async def update_form_settings(
+    template_id: int,
+    payload: FormSettingsRequest,
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+):
+    # Form-level settings edited on the Forms page — today just the filling
+    # window. Never touches questions, so nothing is re-scored.
+    user = await _get_current_user(request, authorization)
+    _require_hr_editor(user)
+    document = await _load_editable_template(request, template_id)
+    document["fill_window_months"] = payload.fill_window_months
+    return _form_editor_response(await _replace_template(request, document))
+
+
 @app.get("/api/hr/forms")
 async def list_forms(request: Request, authorization: Optional[str] = Header(default=None)):
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     _require_hr_editor(user)
     forms = []
     for template_id in EDITABLE_TEMPLATE_IDS:
@@ -2001,7 +2176,7 @@ async def get_question_has_answers(
     # Asked by the edit dialog when it opens, so it can lock the Type field
     # up front instead of HR finding out on Save — update_form_question below
     # still enforces the same rule.
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     _require_hr_editor(user)
     document = await _load_editable_template(request, template_id)
     _find_question(document, question_number)
@@ -2021,7 +2196,7 @@ async def add_form_question(
     request: Request,
     authorization: Optional[str] = Header(default=None),
 ):
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     _require_hr_editor(user)
     if _is_system_question_text(template_id, payload.question.strip()):
         raise HTTPException(status_code=400, detail="That question name is reserved by the system.")
@@ -2044,25 +2219,17 @@ async def update_form_question(
     request: Request,
     authorization: Optional[str] = Header(default=None),
 ):
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     _require_hr_editor(user)
 
     document = await _load_editable_template(request, template_id)
     existing = _find_question(document, question_number)
     if _is_system_question_text(template_id, existing.get("question")):
-        # System questions may only be moved (order/section).
-        if payload.question.strip() != existing["question"] or payload.type != existing.get("type"):
-            raise HTTPException(
-                status_code=400, detail="This system question can be moved, but its text and type can't be changed."
-            )
-        # Everything else stays exactly as stored — not re-validated through
-        # _build_question, since e.g. "Review Period" is a radio whose options
-        # are generated at load time (_load_questions) and may not be stored.
-        updated = dict(existing)
-        updated["section"] = payload.section.strip()
-        if payload.order is not None:
-            updated["order"] = payload.order
-    elif _is_system_question_text(template_id, payload.question.strip()):
+        # System questions are read-only: the app finds them by their exact
+        # wording and expects them in a fixed place, so nothing about them
+        # (text, type, section, or position) can be changed.
+        raise HTTPException(status_code=400, detail="System questions can't be edited.")
+    if _is_system_question_text(template_id, payload.question.strip()):
         raise HTTPException(status_code=400, detail="That question name is reserved by the system.")
     else:
         # Answers are stored in a shape that depends on the type (text, date,
@@ -2092,7 +2259,7 @@ async def delete_form_question(
     request: Request,
     authorization: Optional[str] = Header(default=None),
 ):
-    user = _get_current_user(authorization)
+    user = await _get_current_user(request, authorization)
     _require_hr_editor(user)
 
     document = await _load_editable_template(request, template_id)

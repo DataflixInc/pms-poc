@@ -24,9 +24,11 @@ export interface EvaluationSummaryProps {
   summary: RatingSummary | null;
 }
 
-// Points rounded to one decimal, whole numbers left as-is: 61.25 → 61.3,
-// 7.5 → 7.5, 85 → 85. Display only — stored values keep 2-decimal precision.
-export const formatPoints = (points: number) => String(Math.round(points * 10) / 10);
+// Points shown to at most 2 decimals — the precision the backend stores
+// (_score_submission in main.py) — with trailing zeros dropped, so whole
+// totals read as whole numbers: 61.25 → "61.25", 57.8 → "57.8", 85 → "85",
+// 100 → "100". Never rounds away a stored decimal.
+export const formatPoints = (points: number) => String(Number(points.toFixed(2)));
 
 // Manager Evaluation tab's sidebar (see ManagerEmployeeReview.tsx): a compact
 // donut of the live rating-question answers, with the rating quality score
@@ -36,12 +38,12 @@ const EvaluationSummary: React.FC<EvaluationSummaryProps> = ({ summary }) => {
   const slices: RatingDistributionSlice[] =
     summary?.rows.map((row) => ({ label: row.label, value: row.count, color: RATING_COLORS[row.label] })) || [];
 
-  // Points earned / possible from each question's own points (e.g. "61.25/85"
-  // on the Manager Review) — "—" until HR has given the form's questions points.
-  const centerLabel =
-    summary && summary.possiblePoints > 0
-      ? `${formatPoints(summary.earnedPoints)}/${formatPoints(summary.possiblePoints)}`
-      : '—';
+  // Points earned / possible from each question's own points (e.g. "61.25"
+  // over "/ 85.00" on the Manager Review) — split over two lines so both fit
+  // inside the ring; "—" until HR has given the form's questions points.
+  const hasPoints = !!summary && summary.possiblePoints > 0;
+  const centerLabel = hasPoints ? formatPoints(summary!.earnedPoints) : '—';
+  const centerSubLabel = hasPoints ? `/ ${formatPoints(summary!.possiblePoints)}` : 'Score';
 
   return (
     <div className="evaluation-summary-card">
@@ -74,7 +76,7 @@ const EvaluationSummary: React.FC<EvaluationSummaryProps> = ({ summary }) => {
         </div>
       ) : (
         <>
-          <RatingDistributionChart slices={slices} centerLabel={centerLabel} />
+          <RatingDistributionChart slices={slices} centerLabel={centerLabel} centerSubLabel={centerSubLabel} />
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 20 }}>
             {summary.rows.map((row) => (

@@ -14,8 +14,14 @@ interface RatingDistributionChartProps {
   // string rather than a number+hardcoded "%" so a caller applying a weight
   // (e.g. "64/80") isn't forced into percentage formatting.
   centerLabel: string;
+  // Small second line under centerLabel (default "Score") — e.g. "/ 85.00",
+  // so a 2-decimal "61.25 / 85.00" fits inside the ring's hole.
+  centerSubLabel?: string;
   size?: number;
 }
+
+// Extra stroke width (px) on the segment under the cursor.
+const HOVER_GROWTH = 4;
 
 // Small donut built from stacked SVG circles (stroke-dasharray trick) rather
 // than a charting library — no chart library is installed in this project,
@@ -25,14 +31,25 @@ interface RatingDistributionChartProps {
 // mark to separate it. Deliberately just the ring + center label — the
 // legend is a separate, differently-laid-out concern the caller (see
 // EvaluationSummary) renders below it.
-const RatingDistributionChart: React.FC<RatingDistributionChartProps> = ({ slices, centerLabel, size = 128 }) => {
+const RatingDistributionChart: React.FC<RatingDistributionChartProps> = ({ slices, centerLabel, centerSubLabel = 'Score', size = 128 }) => {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
 
   const answered = slices.reduce((sum, s) => sum + s.value, 0);
   const radius = size / 2;
   const baseStrokeWidth = size * 0.22;
-  const innerRadius = radius - baseStrokeWidth / 2;
+  // A hovered segment's stroke grows by HOVER_GROWTH (half of it outward), so
+  // the ring is inset by that much to keep the hovered edge inside the SVG
+  // instead of being clipped at its bounds.
+  const hoverInset = HOVER_GROWTH / 2;
+  const innerRadius = radius - hoverInset - baseStrokeWidth / 2;
   const circumference = 2 * Math.PI * innerRadius;
+  // Width of the empty hole inside the ring, less a margin so text never
+  // touches the segments. Center text shrinks below its preferred size when
+  // it wouldn't fit (e.g. "100.00"), assuming ~0.6em per character — tabular
+  // digits and "." / "/" are all at or under that.
+  const holeWidth = 2 * (innerRadius - baseStrokeWidth / 2) * 0.82;
+  const fitFontSize = (text: string, preferred: number) =>
+    Math.min(preferred, holeWidth / (Math.max(text.length, 1) * 0.6));
   const gapPx = answered > 1 ? 3 : 0;
 
   let cumulativeLength = 0;
@@ -68,7 +85,7 @@ const RatingDistributionChart: React.FC<RatingDistributionChartProps> = ({ slice
                 r={innerRadius}
                 fill="none"
                 stroke={segment.color}
-                strokeWidth={hoveredIndex === index ? baseStrokeWidth + 4 : baseStrokeWidth}
+                strokeWidth={hoveredIndex === index ? baseStrokeWidth + HOVER_GROWTH : baseStrokeWidth}
                 strokeDasharray={`${segment.length} ${circumference - segment.length}`}
                 strokeDashoffset={segment.offset}
                 onMouseEnter={() => setHoveredIndex(index)}
@@ -84,17 +101,22 @@ const RatingDistributionChart: React.FC<RatingDistributionChartProps> = ({ slice
           x={radius}
           y={radius - 4}
           textAnchor="middle"
-          style={{ fontSize: 20, fontWeight: 600, fill: '#F4F1F8' }}
+          style={{
+            fontSize: fitFontSize(centerLabel, 18),
+            fontWeight: 600,
+            fill: '#F4F1F8',
+            fontVariantNumeric: 'tabular-nums',
+          }}
         >
           {centerLabel}
         </text>
         <text
           x={radius}
-          y={radius + 16}
+          y={radius + 14}
           textAnchor="middle"
-          style={{ fontSize: 11, fill: '#8B86A2' }}
+          style={{ fontSize: fitFontSize(centerSubLabel, 11), fill: '#8B86A2', fontVariantNumeric: 'tabular-nums' }}
         >
-          Score
+          {centerSubLabel}
         </text>
       </svg>
     </div>

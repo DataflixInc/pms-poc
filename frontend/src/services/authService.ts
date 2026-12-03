@@ -154,9 +154,11 @@ export class MicrosoftAuthService {
 
   /**
    * Get the ID token for the signed-in account (silently, from MSAL's cache
-   * or a background refresh) — sent to the backend to exchange for a PMS token
+   * or a background refresh) — sent to the backend to exchange for a PMS token.
+   * forceRefresh skips MSAL's cache so the ID token is guaranteed fresh — used
+   * when renewing the PMS token, since the backend rejects an expired ID token.
    */
-  static async getIdToken(): Promise<string> {
+  static async getIdToken(forceRefresh: boolean = false): Promise<string> {
     const msalInstance = await this.initialize();
     const account = await this.getCurrentAccount();
 
@@ -167,6 +169,7 @@ export class MicrosoftAuthService {
     const response = await msalInstance.acquireTokenSilent({
       scopes: this.graphScopes,
       account: account,
+      forceRefresh,
     });
     return response.idToken;
   }

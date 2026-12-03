@@ -46,6 +46,15 @@
   flex-shrink: 0;
 }
 
+/* Five KPI cards in one row from xl (1200px) up; antd's 24-column grid has
+   no 1/5 span, so the column width is set here. */
+@media (min-width: 1200px) {
+  .hr-dashboard .hr-dashboard__cards > .hr-dashboard__card-col {
+    flex: 0 0 20%;
+    max-width: 20%;
+  }
+}
+
 /* ---- KPI cards (compact) ---- */
 .hr-dashboard .manager-overview-card .ant-card-body {
   padding: 10px 14px;
@@ -264,4 +273,34 @@
   .hr-dashboard .app-content-card {
     min-height: 360px;
   }
+}
+
+/* Overall Status column (HRDashboard.tsx): hover tooltip listing each review
+   step — dot, step name, and its state (Submitted / Approved / Pending /
+   Rejected / N/A) in that state's colour. */
+.review-steps-tooltip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 0;
+  min-width: 210px;
+}
+
+.review-steps-tooltip__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.review-steps-tooltip__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.review-steps-tooltip__name {
+  flex: 1;
+  color: #F4F1F8;
 }

@@ -1,4 +1,6 @@
 import { emitServerError } from './serverErrorBus';
+import { MicrosoftAuthService } from './authService';
+import { redirectToLoginAfterTimeout } from '../utils/sessionTimeout';
 
 // API Service for backend endpoints used by Login, Dashboard, and Self-Assessment
 // Centralized API management with proper error handling and token management
@@ -14,6 +16,9 @@ const DEFAULT_500_TITLE = 'Unable to Load Details';
 const DEFAULT_500_MESSAGE =
   'A temporary connection issue occurred while fetching data. Please try again.';
 const AUTO_RETRY_500_DELAY_MS = 300;
+
+// Fired on window after a background token renewal stores a new token.
+export const AUTH_TOKEN_REFRESHED_EVENT = 'pms:auth-token-refreshed';
 
 interface LoginResponse {
   success: boolean;
@@ -277,6 +282,9 @@ export interface EditableForm {
   template_id: number;
   title?: string;
   header_title?: string;
+  // Months the form stays open after its review period closes (set by HR on
+  // the Forms page; defaults from the requirements doc). Not enforced yet.
+  fill_window_months?: number;
   questions: EditableFormQuestion[];
 }
 
@@ -324,16 +332,52 @@ interface EmployeeMutationResponse {
 }
 
 class ApiService {
+  // Shared by every caller while a renewal is in flight, so several requests
+  // failing with 401 at once trigger one renewal, not one each.
+  private static refreshInFlight: Promise<boolean> | null = null;
+
   private static getAuthToken(): string | null {
     const token = sessionStorage.getItem('authToken') || localStorage.getItem('authToken');
     return token;
+  }
+
+  // Renews the 1-hour PMS token without user interaction: MSAL silently
+  // fetches a fresh Microsoft ID token, and the backend exchanges it for a new
+  // PMS token (re-reading the user's role from the database as it does).
+  // Resolves false if renewal isn't possible (Microsoft session gone, account
+  // disabled, user no longer in PMS) — the caller then sends them to /login.
+  static refreshAuthToken(): Promise<boolean> {
+    if (!this.refreshInFlight) {
+      this.refreshInFlight = (async () => {
+        try {
+          const idToken = await MicrosoftAuthService.getIdToken(true);
+          const response = await this.microsoftLogin(idToken);
+          if (!response.success || !response.token) {
+            return false;
+          }
+          sessionStorage.setItem('authToken', response.token);
+          localStorage.setItem('authToken', response.token);
+          // Lets AuthContext refresh the signed-in user (e.g. a role change
+          // shows/hides the HR menus) without a page reload.
+          window.dispatchEvent(new Event(AUTH_TOKEN_REFRESHED_EVENT));
+          return true;
+        } catch (error) {
+          console.warn('Token renewal failed:', error);
+          return false;
+        } finally {
+          this.refreshInFlight = null;
+        }
+      })();
+    }
+    return this.refreshInFlight;
   }
 
   private static async makeRequest<T>(
     endpoint: string,
     options: RequestInit = {},
     isPublic: boolean = false,
-    attempt: number = 0
+    attempt: number = 0,
+    authRetried: boolean = false
   ): Promise<T> {
     const url = `${API_BASE_URL}${endpoint}`;
     const token = this.getAuthToken();
@@ -365,6 +409,16 @@ class ApiService {
       const method = String(config.method || options.method || 'GET').toUpperCase();
       const response = await fetch(url, config);
 
+      // Expired token (e.g. the user came back after a long idle stretch):
+      // renew once and replay the request. If renewal fails, the session is
+      // over — same exit as the inactivity timeout.
+      if (response.status === 401 && !isPublic && !authRetried) {
+        if (await this.refreshAuthToken()) {
+          return this.makeRequest<T>(endpoint, options, isPublic, attempt, true);
+        }
+        redirectToLoginAfterTimeout();
+      }
+
       // Handle non-JSON responses
       const contentType = response.headers.get('content-type');
       if (!contentType || !contentType.includes('application/json')) {
@@ -372,7 +426,7 @@ class ApiService {
           if (response.status === 500) {
             if (method === 'GET' && attempt === 0) {
               await new Promise<void>((r) => window.setTimeout(r, AUTO_RETRY_500_DELAY_MS));
-              return this.makeRequest<T>(endpoint, options, isPublic, attempt + 1);
+              return this.makeRequest<T>(endpoint, options, isPublic, attempt + 1, authRetried);
             }
 
             if (method === 'GET') {
@@ -401,7 +455,7 @@ class ApiService {
       if (!response.ok) {
         if (response.status === 500 && method === 'GET' && attempt === 0) {
           await new Promise<void>((r) => window.setTimeout(r, AUTO_RETRY_500_DELAY_MS));
-          return this.makeRequest<T>(endpoint, options, isPublic, attempt + 1);
+          return this.makeRequest<T>(endpoint, options, isPublic, attempt + 1, authRetried);
         }
 
         const backendMessage =
@@ -681,6 +735,15 @@ class ApiService {
         body: JSON.stringify(values),
       }
     );
+  }
+
+  // Form-level settings (today just the filling window). Returns the
+  // updated form, like the question endpoints.
+  static async updateFormSettings(templateId: number, settings: { fill_window_months: number }): Promise<EditableForm> {
+    return this.makeRequest(`/api/hr/forms/${encodeURIComponent(templateId)}/settings`, {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    });
   }
 
   // Removes the question from the stored form. Answers already saved for it

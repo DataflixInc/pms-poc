@@ -33,6 +33,10 @@ const SLIDER_DEFAULTS = { min: 0, max: 10, step: 1 };
 // Only the Manager and HR Reviews are scored (SCORED_TEMPLATE_IDS in main.py).
 const SCORED_TEMPLATE_IDS = [1002, 1003];
 
+// Highest weightage one question may carry (MAX_QUESTION_WEIGHTAGE in
+// main.py): a single-choice question's best option, or a slider's max points.
+const MAX_QUESTION_WEIGHTAGE = 20;
+
 // The KPI sheet's rule for filling a rating question's points from its
 // weightage: share of the weightage each option earns. Only a starting point
 // typed into the boxes — HR can change any of them, and other weightages are
@@ -444,7 +448,12 @@ const QuestionFormModal: React.FC<QuestionFormModalProps> = ({
                 dependencies={pointOptions.map((option) => ['option_points', option])}
                 rules={[
                   { required: true, message: 'Weightage is required' },
-                  { type: 'number', min: 0.01, max: 100, message: 'Weightage must be above 0 and at most 100' },
+                  {
+                    type: 'number',
+                    min: 0.01,
+                    max: MAX_QUESTION_WEIGHTAGE,
+                    message: `Weightage must be above 0 and at most ${MAX_QUESTION_WEIGHTAGE}`,
+                  },
                   ({ getFieldValue }) => ({
                     validator: (_, value?: number) => {
                       const highest = highestPoints(getFieldValue('option_points'), pointOptions);
@@ -455,7 +464,7 @@ const QuestionFormModal: React.FC<QuestionFormModalProps> = ({
                   }),
                 ]}
               >
-                <InputNumber style={{ width: 180 }} min={0.01} max={100} step={5} controls={false} />
+                <InputNumber style={{ width: 180 }} min={0.01} max={MAX_QUESTION_WEIGHTAGE} step={5} controls={false} />
               </Form.Item>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: '1 1 260px' }}>
                 <InfoCircleOutlined style={{ color: 'rgba(255, 255, 255, 0.45)' }} />
@@ -481,7 +490,7 @@ const QuestionFormModal: React.FC<QuestionFormModalProps> = ({
                     dependencies={usesRatingOptions ? DEFAULT_RATING_OPTIONS.map((o) => ['option_points', o]) : []}
                     rules={[
                       { required: true, message: 'Required' },
-                      { type: 'number', min: 0, max: 100, message: '0 to 100' },
+                      { type: 'number', min: 0, max: MAX_QUESTION_WEIGHTAGE, message: `0 to ${MAX_QUESTION_WEIGHTAGE}` },
                       // Does not meet < Meets < Outstanding: each rating must
                       // be worth more than the one below it.
                       ({ getFieldValue }) => ({
@@ -497,7 +506,7 @@ const QuestionFormModal: React.FC<QuestionFormModalProps> = ({
                       }),
                     ]}
                   >
-                    <InputNumber style={{ width: '100%' }} min={0} max={100} step={0.25} controls={false} />
+                    <InputNumber style={{ width: '100%' }} min={0} max={MAX_QUESTION_WEIGHTAGE} step={0.25} controls={false} />
                   </Form.Item>
                 </Col>
               ))}
@@ -512,10 +521,15 @@ const QuestionFormModal: React.FC<QuestionFormModalProps> = ({
             extra="Earned in proportion to the answer, e.g. 75 on a 0-100 slider worth 10 earns 7.5."
             rules={[
               { required: true, message: 'Max points is required' },
-              { type: 'number', min: 0.01, max: 100, message: 'Max points must be above 0 and at most 100' },
+              {
+                type: 'number',
+                min: 0.01,
+                max: MAX_QUESTION_WEIGHTAGE,
+                message: `Max points must be above 0 and at most ${MAX_QUESTION_WEIGHTAGE}`,
+              },
             ]}
           >
-            <InputNumber style={{ width: '100%' }} min={0.01} max={100} step={0.5} controls={false} />
+            <InputNumber style={{ width: '100%' }} min={0.01} max={MAX_QUESTION_WEIGHTAGE} step={0.5} controls={false} />
           </Form.Item>
         )}
 

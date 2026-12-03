@@ -1,11 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Table, Typography, Button, Tabs, Modal, Tooltip, message } from 'antd';
-import { FileSearchOutlined, LockOutlined, PlusOutlined } from '@ant-design/icons';
+import { Table, Typography, Button, Tabs, Modal, Tooltip, Select, message } from 'antd';
+import { FileSearchOutlined, InfoCircleOutlined, LockOutlined, PlusOutlined } from '@ant-design/icons';
+import dayjs from 'dayjs';
 import ApiService, { EditableForm, EditableFormQuestion } from '../services/apiService';
 import FormLoadingState from './FormLoadingState';
 import QuestionFormModal, { QUESTION_TYPE_OPTIONS } from './QuestionFormModal';
 import { questionMaxPoints } from '../utils/ratingSummary';
-import { formatPoints } from './EvaluationSummary';
 import '../styles/pageLayout.css';
 import '../styles/teamTable.css';
 import '../styles/formsTable.css';
@@ -19,6 +19,29 @@ const FORM_NAMES: Record<number, string> = {
   1004: 'Overall Review',
 };
 
+// Filling window: how many months each form stays open after its review
+// period closes. HR picks it per form (saved via PUT /api/hr/forms/{id}/
+// settings); the backend returns the requirements-doc default (§4: Self 1,
+// others 2) until it's set. Not enforced yet — every form still closes on
+// the period's last day (_current_review_period_id in main.py).
+const FILL_WINDOW_OPTIONS = [1, 2, 3, 4, 5, 6].map((months) => ({
+  value: months,
+  label: `${months} ${months === 1 ? 'month' : 'months'}`,
+}));
+
+// The current half-year review period (Jan–Jun or Jul–Dec, same rule as
+// _current_review_period in main.py) and the date a form with a window of
+// `months` is due: the last day of the month that many months after the
+// period ends. E.g. Jul–Dec 2026 + 1 month → 31 Jan 2027.
+const fillWindowDates = (months: number, today = dayjs()) => {
+  const periodStart = today.month() >= 6 ? today.month(6).startOf('month') : today.month(0).startOf('month');
+  const periodEnd = periodStart.add(5, 'month').endOf('month');
+  return {
+    period: `${periodStart.format('MMM YYYY')} – ${periodEnd.format('MMM YYYY')}`,
+    due: periodEnd.add(months, 'month').endOf('month').format('D MMM YYYY'),
+  };
+};
+
 const QUESTION_TYPE_LABELS: Record<string, string> = {
   text: 'Text',
   ...Object.fromEntries(QUESTION_TYPE_OPTIONS.map((option) => [option.value, option.label])),
@@ -28,7 +51,8 @@ const QUESTION_TYPE_LABELS: Record<string, string> = {
 // (including order), and delete. Backed by /api/hr/forms in main.py, which
 // gives every question a permanent number so edits never shift answers
 // already saved, and protects the questions the app finds by their wording
-// (is_system): they're listed with a System badge and can only be moved. Every mutation returns the updated form, so the table is
+// (is_system): they're listed with a System badge and are read-only (no edit,
+// move, or delete). Every mutation returns the updated form, so the table is
 // refreshed straight from the server's response.
 const Forms: React.FC = () => {
   const [forms, setForms] = useState<EditableForm[]>([]);
@@ -38,6 +62,7 @@ const Forms: React.FC = () => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingQuestion, setEditingQuestion] = useState<EditableFormQuestion | null>(null);
   const [deletingNumber, setDeletingNumber] = useState<number | null>(null);
+  const [savingWindow, setSavingWindow] = useState(false);
   // Hook form of Modal.confirm, so the confirm dialog picks up the app's
   // dark theme (the static Modal.confirm ignores ConfigProvider).
   const [modal, modalContextHolder] = Modal.useModal();
@@ -137,6 +162,21 @@ const Forms: React.FC = () => {
     });
   };
 
+  // Saves straight away on change; the response is the updated form.
+  const handleFillWindowChange = async (months: number) => {
+    if (activeTemplateId === undefined) return;
+    setSavingWindow(true);
+    try {
+      replaceForm(await ApiService.updateFormSettings(activeTemplateId, { fill_window_months: months }));
+      message.success('Submission window updated');
+    } catch (err: any) {
+      message.error(err?.message || 'Failed to update submission window');
+      await reloadForms();
+    } finally {
+      setSavingWindow(false);
+    }
+  };
+
   const handleDelete = async (question: EditableFormQuestion) => {
     if (activeTemplateId === undefined) return;
     setDeletingNumber(question.question_number);
@@ -191,7 +231,7 @@ const Forms: React.FC = () => {
         <div className="forms-question-cell">
           <span className="forms-question-text">{record.question}</span>
           {record.is_system && (
-            <Tooltip title="Used by the system — can be moved, but not renamed or deleted">
+            <Tooltip title="Used by the system — can't be edited, moved, or deleted">
               <span className="forms-system-badge">
                 <LockOutlined />
                 System
@@ -221,7 +261,9 @@ const Forms: React.FC = () => {
       render: (_: unknown, record: EditableFormQuestion) => {
         const maxPoints = questionMaxPoints(record);
         return maxPoints !== undefined ? (
-          <span className="forms-required-yes">{formatPoints(maxPoints)}</span>
+          // Exact value HR configured (e.g. 7.5) — same figure the review
+          // screens show via formatPoints.
+          <span className="forms-required-yes">{maxPoints}</span>
         ) : (
           <span className="forms-section-text">—</span>
         );
@@ -247,9 +289,17 @@ const Forms: React.FC = () => {
       align: 'right' as const,
       render: (_: unknown, record: EditableFormQuestion) => (
         <div className="forms-table-actions">
-          <Button size="small" onClick={() => openEditModal(record)} disabled={deletingNumber !== null}>
-            Edit
-          </Button>
+          {record.is_system ? (
+            <Tooltip title="System questions can't be edited">
+              <Button size="small" disabled>
+                Edit
+              </Button>
+            </Tooltip>
+          ) : (
+            <Button size="small" onClick={() => openEditModal(record)} disabled={deletingNumber !== null}>
+              Edit
+            </Button>
+          )}
           {record.is_system ? (
             <Tooltip title="System questions can't be deleted">
               <Button size="small" danger disabled>
@@ -293,6 +343,39 @@ const Forms: React.FC = () => {
           Add Question
         </Button>
       </div>
+
+      {activeForm?.fill_window_months !== undefined && (() => {
+        const months = activeForm.fill_window_months;
+        const { period, due } = fillWindowDates(months);
+        return (
+          <div className="forms-fill-window">
+            {/* Main line: the setting itself, read as one sentence. */}
+            <div className="forms-fill-window__main">
+              <Text strong>Submission window</Text>
+              <Select
+                size="small"
+                className="forms-fill-window__select"
+                value={months}
+                options={FILL_WINDOW_OPTIONS}
+                onChange={handleFillWindowChange}
+                loading={savingWindow}
+                disabled={savingWindow}
+                aria-label="Submission window"
+              />
+              <Text>after the review period closes</Text>
+            </div>
+            {/* Secondary line: what that window means for the current period. */}
+            <div className="forms-fill-window__meta">
+              <Text type="secondary">Review period: {period}</Text>
+              <span className="forms-fill-window__dot" aria-hidden="true">·</span>
+              <Text type="secondary">Submission deadline: {due}</Text>
+              <Tooltip title="Not enforced yet: the app still closes each review period on its last day.">
+                <InfoCircleOutlined className="forms-fill-window__info" aria-label="Not enforced yet" tabIndex={0} />
+              </Tooltip>
+            </div>
+          </div>
+        );
+      })()}
 
       <div className="app-content-card">
         <Table

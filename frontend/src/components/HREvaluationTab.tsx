@@ -321,7 +321,7 @@ const HREvaluationTab: React.FC<HREvaluationTabProps> = ({
         </div>
         {!hideScores && (
           <div className="manager-eval-tab-layout__summary">
-            <PerformanceHikeReference scorePercentage={ratingSummary.scorePercentage} />
+            <PerformanceHikeReference scorePercentage={ratingSummary.scorePercentage} complete={ratingSummary.complete} />
             <EvaluationSummary summary={ratingSummary} />
           </div>
         )}
@@ -479,7 +479,7 @@ const HREvaluationTab: React.FC<HREvaluationTabProps> = ({
         </Form>
       </div>
       <div className="manager-eval-tab-layout__summary">
-        <PerformanceHikeReference scorePercentage={ratingSummary.scorePercentage} />
+        <PerformanceHikeReference scorePercentage={ratingSummary.scorePercentage} complete={ratingSummary.complete} />
         <EvaluationSummary summary={ratingSummary} />
       </div>
     </div>

@@ -124,3 +124,46 @@
 .forms-table-actions .ant-btn {
   min-width: 64px;
 }
+
+/* Submission window block between the form tabs and the table (Forms.tsx):
+   the setting on one line, the period and deadline as a quieter line below.
+   Both wrap on narrow screens. */
+.forms-fill-window {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.forms-fill-window__main,
+.forms-fill-window__meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.forms-fill-window__main {
+  gap: 6px 10px;
+}
+
+.forms-fill-window__select {
+  width: 120px;
+}
+
+.forms-fill-window__meta {
+  gap: 2px 8px;
+  font-size: 13px;
+}
+
+.forms-fill-window__meta .ant-typography {
+  font-size: 13px;
+}
+
+.forms-fill-window__dot {
+  color: rgba(255, 255, 255, 0.3);
+}
+
+.forms-fill-window__info {
+  color: rgba(255, 255, 255, 0.45);
+  cursor: help;
+}

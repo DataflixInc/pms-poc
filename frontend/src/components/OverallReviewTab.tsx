@@ -118,8 +118,14 @@ const OverallReviewTab: React.FC<OverallReviewTabProps> = ({
 
   const managerPoints = managerScore?.score ?? 0;
   const hrPoints = hrScore?.score ?? 0;
-  const overallScore = managerPoints + hrPoints;
-  const overallMax = (managerScore?.max_score ?? 0) + (hrScore?.max_score ?? 0);
+  // Sum of the stored 2-decimal totals, re-rounded to 2 decimals so float
+  // addition (e.g. 61.25 + 12.1) can't leave a trailing 0.0000000001.
+  const overallScore = Math.round((managerPoints + hrPoints) * 100) / 100;
+  const overallMax = Math.round(((managerScore?.max_score ?? 0) + (hrScore?.max_score ?? 0)) * 100) / 100;
+  // A rejected Manager Review (submitDisabled) will be resubmitted, so the
+  // score isn't final — same rule as overallScorePercentage in hikeBrackets.ts,
+  // which shows "Not scored" on the HR Dashboard in this case.
+  const scorePending = submitDisabled && !approved;
   const pointsLabel = (review?: ReviewScore) =>
     review?.max_score ? `${formatPoints(review.score ?? 0)} / ${formatPoints(review.max_score)}` : '—';
 
@@ -233,6 +239,11 @@ const OverallReviewTab: React.FC<OverallReviewTabProps> = ({
         <div>
           <div className="hr-employee-info-label">Overall Score</div>
           <div style={{ fontSize: 28, fontWeight: 700, color: '#F4F1F8' }}>{overallMax > 0 ? `${formatPoints(overallScore)} / ${formatPoints(overallMax)}` : '—'}</div>
+          {scorePending && overallMax > 0 && (
+            <div style={{ fontSize: 13, fontWeight: 600, color: '#F0C97A' }}>
+              Pending (Manager Review resubmission)
+            </div>
+          )}
         </div>
         <div>
           <div className="hr-employee-info-label">Manager Review</div>

@@ -16,9 +16,12 @@ export interface PerformanceHikeReferenceProps {
   // undefined until at least one scored question is answered (see
   // RatingSummary.scorePercentage) — the table still renders, unhighlighted.
   scorePercentage: number | undefined;
+  // RatingSummary.complete — false while a required rated/scored question is
+  // unanswered (it counts as 0), so the figure is marked as not final.
+  complete?: boolean;
 }
 
-const PerformanceHikeReference: React.FC<PerformanceHikeReferenceProps> = ({ scorePercentage }) => {
+const PerformanceHikeReference: React.FC<PerformanceHikeReferenceProps> = ({ scorePercentage, complete = true }) => {
   const hasScore = typeof scorePercentage === 'number' && !Number.isNaN(scorePercentage);
   const activeBand = getHikeBand(scorePercentage);
 
@@ -29,7 +32,9 @@ const PerformanceHikeReference: React.FC<PerformanceHikeReferenceProps> = ({ sco
           Performance Score &amp; Hike Reference
         </Text>
         <span className="hike-reference-card__current">
-          {hasScore ? `Current ${Math.round(scorePercentage as number)}%` : 'No score yet'}
+          {hasScore
+            ? `Current ${Math.round(scorePercentage as number)}%${complete ? '' : ' · Incomplete'}`
+            : 'No score yet'}
         </span>
       </div>
 

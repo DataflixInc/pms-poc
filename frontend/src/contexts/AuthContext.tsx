@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useEffect, useLayoutEffect, useState, useCallback, useRef, ReactNode } from 'react';
 import { useLocation } from 'react-router-dom';
 import { MicrosoftAuthService } from '../services/authService';
-import ApiService from '../services/apiService';
+import ApiService, { AUTH_TOKEN_REFRESHED_EVENT } from '../services/apiService';
 import JWTUtils from '../utils/jwtUtils';
 import {
   INACTIVITY_TIMEOUT_MS,
@@ -12,6 +12,12 @@ import {
 import { type User, type AuthState, type AuthContextType } from '../types/user';
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
+
+// The backend token lasts 1 hour. Once it has less than 15 minutes left, and
+// the user did something in the last 15 minutes, it's renewed in the
+// background (checked once a minute).
+const TOKEN_RENEW_WINDOW_MS = 15 * 60 * 1000;
+const TOKEN_RENEW_CHECK_MS = 60 * 1000;
 
 // Builds the app's User from the backend token's claims. Every sign-in path
 // (Microsoft, page-reload restore) goes through here so they all
@@ -428,12 +434,26 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
     }, 1000); // Check every second
 
+    // Renew the 1-hour backend token before it expires — only while the user
+    // is actually active, so an idle session isn't kept alive in the
+    // background. An idle user who comes back is covered by ApiService's
+    // renew-on-401 instead.
+    const renewInterval = setInterval(() => {
+      const token = sessionStorage.getItem('authToken') || localStorage.getItem('authToken');
+      const lastActivity = Number(sessionStorage.getItem('lastActivity') || localStorage.getItem('lastActivity'));
+      const recentlyActive = Date.now() - lastActivity < TOKEN_RENEW_WINDOW_MS;
+      if (token && recentlyActive && JWTUtils.isTokenExpiringSoon(token, TOKEN_RENEW_WINDOW_MS / 60000)) {
+        ApiService.refreshAuthToken();
+      }
+    }, TOKEN_RENEW_CHECK_MS);
+
     // Cleanup
     return () => {
       activityEvents.forEach(event => {
         window.removeEventListener(event, updateLastActivity, true);
       });
       clearInterval(checkInterval);
+      clearInterval(renewInterval);
       if (inactivityTimerRef.current) {
         clearTimeout(inactivityTimerRef.current);
       }
@@ -447,6 +467,24 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   useEffect(() => {
     initAuth();
   }, [initAuth]);
+
+  // After a background token renewal, rebuild the user from the new token so
+  // role changes (e.g. promoted to HR) show up in the menus without a reload.
+  // The server already enforces the current role on every request; this only
+  // keeps what the UI shows in step with it.
+  useEffect(() => {
+    const onTokenRefreshed = () => {
+      const token = sessionStorage.getItem('authToken') || localStorage.getItem('authToken');
+      const flatClaims = token ? JWTUtils.getFlatClaims(token) : null;
+      if (!flatClaims || !flatClaims.email) return;
+      const user = userFromClaims(flatClaims);
+      sessionStorage.setItem('manualAuthUser', JSON.stringify(user));
+      localStorage.setItem('manualAuthUser', JSON.stringify(user));
+      setAuthState(prev => (prev.isAuthenticated ? { ...prev, user } : prev));
+    };
+    window.addEventListener(AUTH_TOKEN_REFRESHED_EVENT, onTokenRefreshed);
+    return () => window.removeEventListener(AUTH_TOKEN_REFRESHED_EVENT, onTokenRefreshed);
+  }, []);
 
   // Note: We do NOT clear localStorage on pagehide/pageunload because:
   // 1. sessionStorage already clears automatically when tab closes

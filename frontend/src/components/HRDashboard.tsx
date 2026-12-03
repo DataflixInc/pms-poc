@@ -2,10 +2,17 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Table, Typography, Avatar, Button, Select, Row, Col, Tooltip } from 'antd';
 import type { SortOrder } from 'antd/es/table/interface';
-import { IdcardOutlined, TeamOutlined, ProfileOutlined, StarOutlined, SafetyCertificateOutlined } from '@ant-design/icons';
+import {
+  IdcardOutlined,
+  TeamOutlined,
+  ProfileOutlined,
+  StarOutlined,
+  SafetyCertificateOutlined,
+  AuditOutlined,
+} from '@ant-design/icons';
 import ApiService, { HRDashboardResponse, HREmployee, HRManager, ReviewPeriodOption } from '../services/apiService';
 import FormLoadingState from './FormLoadingState';
-import { getInitials, StatusBadge } from '../utils/teamStatusHelpers';
+import { getInitials, STATUS_CONFIG } from '../utils/teamStatusHelpers';
 import { formatReviewPeriod } from '../utils/reviewPeriodFormat';
 import { SummaryStatCard, ReviewStatusCard } from './ManagerDashboard';
 import {
@@ -128,6 +135,82 @@ const HikeDistributionBar: React.FC<HikeDistributionBarProps> = ({ counts, total
   </div>
 );
 
+// ---- Overall Status column ----
+// The four steps of an employee's review for the selected period, in order,
+// each as done / pending / rejected / not applicable. Same rules the old
+// Self/Manager/HR Review columns used, plus the CDO's Overall Review approval.
+
+type ReviewStepState = 'done' | 'pending' | 'rejected' | 'na';
+
+interface ReviewStep {
+  name: string;
+  state: ReviewStepState;
+  // What the tooltip says for this step, e.g. "Approved" or "Pending".
+  label: string;
+}
+
+const STEP_STATE_DISPLAY: Record<ReviewStepState, { color: string }> = {
+  done: { color: STATUS_CONFIG.submitted.color },
+  pending: { color: STATUS_CONFIG.not_started.color },
+  rejected: { color: STATUS_CONFIG.rejected.color },
+  na: { color: STATUS_CONFIG.not_available.color },
+};
+
+const reviewSteps = (employee: HREmployee): ReviewStep[] => {
+  const manager = employee.manager_evaluation;
+  let managerStep: ReviewStep;
+  if (!manager.has_manager && !manager.submitted) {
+    // No manager assigned and nothing submitted — nobody can do this step.
+    managerStep = { name: 'Manager Review', state: 'na', label: 'N/A (no manager)' };
+  } else if (!manager.submitted) {
+    managerStep = { name: 'Manager Review', state: 'pending', label: 'Pending' };
+  } else if (manager.approval_status === 'rejected') {
+    managerStep = { name: 'Manager Review', state: 'rejected', label: 'Rejected' };
+  } else {
+    managerStep = {
+      name: 'Manager Review',
+      state: 'done',
+      label: manager.approval_status === 'approved' ? 'Approved' : 'Submitted',
+    };
+  }
+  return [
+    {
+      name: 'Self Review',
+      state: employee.self_assessment.submitted ? 'done' : 'pending',
+      label: employee.self_assessment.submitted ? 'Submitted' : 'Pending',
+    },
+    managerStep,
+    {
+      name: 'HR Review',
+      state: employee.hr_evaluation.submitted ? 'done' : 'pending',
+      label: employee.hr_evaluation.submitted ? 'Submitted' : 'Pending',
+    },
+    {
+      name: 'Overall Review',
+      state: employee.overall_review.submitted ? 'done' : 'pending',
+      label: employee.overall_review.submitted ? 'Approved' : 'Pending',
+    },
+  ];
+};
+
+// The single badge: Completed once the Overall Review is approved (the last
+// step, which needs all the others), Rejected while the Manager Review is
+// sent back, Not Started before anything is in, otherwise In Progress (the
+// hover list shows which steps are done).
+const overallStatus = (steps: ReviewStep[]) => {
+  const done = steps.filter((step) => step.state === 'done').length;
+  if (steps[steps.length - 1].state === 'done') {
+    return { ...STATUS_CONFIG.submitted, label: 'Completed' };
+  }
+  if (steps.some((step) => step.state === 'rejected')) {
+    return { ...STATUS_CONFIG.rejected, label: 'Rejected' };
+  }
+  if (done === 0) {
+    return { ...STATUS_CONFIG.not_started, label: 'Not Started' };
+  }
+  return { ...STATUS_CONFIG.in_progress, label: 'In Progress' };
+};
+
 const HRDashboard: React.FC = () => {
   const navigate = useNavigate();
   // Same page for HR and the CDO; the title follows the sidebar label
@@ -247,6 +330,10 @@ const HRDashboard: React.FC = () => {
   const managerEvalPendingCount = totalCount - managerEvalSubmittedCount;
   const hrEvalSubmittedCount = filteredEmployees.filter(isHREvaluationSubmittedForPeriod).length;
   const hrEvalPendingCount = totalCount - hrEvalSubmittedCount;
+  // Overall Review = the CDO's final approval (same flag as the Overall
+  // Status column's last step).
+  const overallReviewApprovedCount = filteredEmployees.filter((employee) => employee.overall_review.submitted).length;
+  const overallReviewPendingCount = totalCount - overallReviewApprovedCount;
 
   const columns = [
     {
@@ -265,44 +352,53 @@ const HRDashboard: React.FC = () => {
     {
       title: 'Manager',
       key: 'manager_name',
+      // The table is table-layout: fixed (scroll.y), so every column without
+      // a width splits the leftover space equally. A share here leaves
+      // Employee as the one flexible column, instead of Manager growing wide
+      // and pushing Overall Status far from the name.
+      width: '22%',
       render: (_: unknown, record: HREmployee) => record.manager_name || '—',
     },
     {
-      title: 'Self Review',
-      key: 'self_assessment_status',
-      render: (_: unknown, record: HREmployee) => (
-        <StatusBadge status={isSelfAssessmentSubmittedForPeriod(record) ? 'submitted' : 'not_started'} />
-      ),
-    },
-    {
-      title: 'Manager Review',
-      key: 'manager_evaluation_status',
-      render: (_: unknown, record: HREmployee) =>
-        // "N/A" only when there's truly nothing to show — no manager
-        // currently assigned AND no submission for the selected period. A
-        // submission that already exists is real regardless of whether the
-        // employee's manager assignment has since changed, so it still gets
-        // shown (and stays viewable) rather than being masked as N/A.
-        !record.manager_evaluation.has_manager && !isManagerEvaluationSubmittedForPeriod(record) ? (
-          <Text type="secondary">N/A</Text>
-        ) : (
-          <StatusBadge
-            status={
-              isManagerEvaluationSubmittedForPeriod(record)
-                ? record.manager_evaluation.approval_status === 'rejected'
-                  ? 'rejected'
-                  : 'submitted'
-                : 'not_started'
+      // One badge for the whole review chain (Self → Manager → HR → Overall);
+      // hovering (or focusing) it lists which steps are done and which are
+      // pending — see reviewSteps / overallStatus below.
+      title: 'Overall Status',
+      key: 'overall_status',
+      width: 170,
+      render: (_: unknown, record: HREmployee) => {
+        const steps = reviewSteps(record);
+        const status = overallStatus(steps);
+        return (
+          <Tooltip
+            title={
+              <div className="review-steps-tooltip">
+                {steps.map((step) => (
+                  <div key={step.name} className="review-steps-tooltip__row">
+                    <span
+                      className="review-steps-tooltip__dot"
+                      style={{ backgroundColor: STEP_STATE_DISPLAY[step.state].color }}
+                    />
+                    <span className="review-steps-tooltip__name">{step.name}</span>
+                    <span style={{ color: STEP_STATE_DISPLAY[step.state].color }}>{step.label}</span>
+                  </div>
+                ))}
+              </div>
             }
-          />
-        ),
-    },
-    {
-      title: 'HR Review',
-      key: 'hr_evaluation_status',
-      render: (_: unknown, record: HREmployee) => (
-        <StatusBadge status={isHREvaluationSubmittedForPeriod(record) ? 'submitted' : 'not_started'} />
-      ),
+          >
+            {/* Focusable so keyboard users can open the tooltip too. */}
+            <span
+              tabIndex={0}
+              className="status-badge"
+              style={{ color: status.color, backgroundColor: status.background, cursor: 'default' }}
+              aria-label={`${status.label}. ${steps.map((step) => `${step.name}: ${step.label}`).join(', ')}`}
+            >
+              <span className="status-badge-dot" style={{ backgroundColor: status.color }} />
+              {status.label}
+            </span>
+          </Tooltip>
+        );
+      },
     },
     {
       // Overall Score % in a pill coloured by its hike band (getHikeBand) —
@@ -426,7 +522,10 @@ const HRDashboard: React.FC = () => {
         align="stretch"
         style={{ marginBottom: 16 }}
       >
-        <Col xs={24} sm={12} lg={6}>
+        {/* Five cards: 1 per row on phones, 2 on small screens, 3 on medium,
+            all 5 in one row from xl up (hr-dashboard__card-col in
+            hrDashboard.css). */}
+        <Col xs={24} sm={12} md={8} className="hr-dashboard__card-col">
           <SummaryStatCard
             icon={<TeamOutlined />}
             value={totalCount}
@@ -435,7 +534,7 @@ const HRDashboard: React.FC = () => {
             iconBackground="#3B82F6"
           />
         </Col>
-        <Col xs={24} sm={12} lg={6}>
+        <Col xs={24} sm={12} md={8} className="hr-dashboard__card-col">
           <ReviewStatusCard
             icon={<ProfileOutlined />}
             title="Self Reviews"
@@ -446,7 +545,7 @@ const HRDashboard: React.FC = () => {
             pendingCount={selfAssessmentPendingCount}
           />
         </Col>
-        <Col xs={24} sm={12} lg={6}>
+        <Col xs={24} sm={12} md={8} className="hr-dashboard__card-col">
           <ReviewStatusCard
             icon={<StarOutlined />}
             title="Manager Reviews"
@@ -459,7 +558,7 @@ const HRDashboard: React.FC = () => {
             pendingLabel="Not Completed"
           />
         </Col>
-        <Col xs={24} sm={12} lg={6}>
+        <Col xs={24} sm={12} md={8} className="hr-dashboard__card-col">
           <ReviewStatusCard
             icon={<SafetyCertificateOutlined />}
             title="HR Reviews"
@@ -470,6 +569,19 @@ const HRDashboard: React.FC = () => {
             submittedLabel="Completed"
             pendingCount={hrEvalPendingCount}
             pendingLabel="Not Completed"
+          />
+        </Col>
+        <Col xs={24} sm={12} md={8} className="hr-dashboard__card-col">
+          <ReviewStatusCard
+            icon={<AuditOutlined />}
+            title="Overall Reviews"
+            subtitle="Track final approvals"
+            iconColor="#FFFFFF"
+            iconBackground="#F59E0B"
+            submittedCount={overallReviewApprovedCount}
+            submittedLabel="Approved"
+            pendingCount={overallReviewPendingCount}
+            pendingLabel="Not Approved"
           />
         </Col>
       </Row>

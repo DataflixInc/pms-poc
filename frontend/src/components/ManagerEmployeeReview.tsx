@@ -232,8 +232,10 @@ const ManagerEmployeeReview: React.FC = () => {
                     />
                   </div>
                   <div className="manager-eval-tab-layout__summary">
-                    <PerformanceHikeReference scorePercentage={ratingSummary?.scorePercentage} />
-                    <EvaluationSummary summary={ratingSummary} />
+                    <PerformanceHikeReference scorePercentage={ratingSummary?.scorePercentage} complete={ratingSummary?.complete ?? true} />
+                    <div className="manager-eval-tab-layout__sticky">
+                      <EvaluationSummary summary={ratingSummary} />
+                    </div>
                   </div>
                 </div>
               ),

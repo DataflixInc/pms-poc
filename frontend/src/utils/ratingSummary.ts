@@ -97,8 +97,8 @@ export interface RatingSummary {
   // since 0% would misleadingly read as "worst possible".
   scorePercentage: number | undefined;
   rows: RatingSummaryRow[];
-  // False while any required rating question is still unanswered —
-  // EvaluationSummary shows "Incomplete" from it.
+  // False while any required rating or scored question is still unanswered —
+  // EvaluationSummary and PerformanceHikeReference show "Incomplete" from it.
   complete: boolean;
 }
 
@@ -117,7 +117,9 @@ export function computeRatingSummary(
   let earnedPoints = 0;
   let possiblePoints = 0;
   let pointsAnswered = 0;
-  let requiredUnanswered = 0;
+  // Question numbers of required questions still unanswered — a Set so a
+  // question that is both scored and a rating question is counted once.
+  const requiredUnanswered = new Set<number>();
   for (const question of questions) {
     const maxPoints = questionMaxPoints(question);
     if (maxPoints === undefined) continue;
@@ -126,8 +128,18 @@ export function computeRatingSummary(
     if (points !== undefined) {
       earnedPoints += points;
       pointsAnswered += 1;
+    } else if (question.required !== false) {
+      // A scored single-choice question with its own (non-rating) options
+      // counts toward the score too, so leaving it blank must also keep the
+      // summary "Incomplete".
+      requiredUnanswered.add(question.question_number);
     }
   }
+  // Same 2-decimal totals _score_submission in main.py stores, and the
+  // percentage is taken from those (as _score_fields does), not from the
+  // unrounded running sums.
+  const roundedEarned = Math.round(earnedPoints * 100) / 100;
+  const roundedPossible = Math.round(possiblePoints * 100) / 100;
   for (const question of ratingQuestions) {
     const rawAnswer = answerSource[String(question.question_number)];
     const label = question.type === 'slider' ? sliderRatingLabel(question, rawAnswer) : rawAnswer;
@@ -135,7 +147,7 @@ export function computeRatingSummary(
       ratingCounts[label] += 1;
       answered += 1;
     } else if (question.required !== false) {
-      requiredUnanswered += 1;
+      requiredUnanswered.add(question.question_number);
     }
   }
   // Percentages are of *answered* rating questions only (never the total,
@@ -144,10 +156,10 @@ export function computeRatingSummary(
   return {
     totalEligible: ratingQuestions.length,
     answered,
-    earnedPoints: Math.round(earnedPoints * 100) / 100,
-    possiblePoints: Math.round(possiblePoints * 100) / 100,
-    scorePercentage: pointsAnswered > 0 && possiblePoints > 0 ? (earnedPoints / possiblePoints) * 100 : undefined,
-    complete: requiredUnanswered === 0,
+    earnedPoints: roundedEarned,
+    possiblePoints: roundedPossible,
+    scorePercentage: pointsAnswered > 0 && roundedPossible > 0 ? (roundedEarned / roundedPossible) * 100 : undefined,
+    complete: requiredUnanswered.size === 0,
     rows: RATING_OPTIONS_DISPLAY_ORDER.map((label) => ({
       label,
       count: ratingCounts[label],

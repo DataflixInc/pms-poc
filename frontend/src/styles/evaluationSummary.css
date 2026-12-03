@@ -26,27 +26,24 @@
   gap: 16px;
 }
 
-/* Sticky only on desktop, where the two columns actually sit side by side —
-   on a single stacked column (below) it would otherwise float over the form
-   as the page scrolls, which isn't what's being asked for there. The
-   scrolling ancestor this sticks within is .app-content-card itself
-   (pageLayout.css: flex: 1; min-height: 0; overflow: auto — the actual
-   scroll container on this page, not the browser window; .app-page-container
-   is height: 100% with overflow: hidden). `top: 0` sticks it right at that
-   card's own padding edge — no extra offset needed, because the header,
-   employee-info grid, workflow status, and tab nav all sit *before* this
-   column in that same scroll flow: none of them are sticky/fixed themselves,
-   so by the time this element's natural position would scroll above the
-   card's top edge, all of those have already scrolled out of view ahead of
-   it. That's what keeps this from ever overlapping them, without having to
-   hardcode a pixel offset that would drift if that header content changes.
-   No max-height/overflow here — the card is always short enough (donut +
-   3-row legend, or the empty state) to need no scrollbar of its own. */
+/* Desktop only (side-by-side columns): only the Evaluation Summary card is
+   sticky; the hike reference card above it scrolls away with the form.
+   Pinning the whole column made it taller than the scroll area on laptop
+   screens, so the bottom of the summary was cut off and couldn't be scrolled
+   into view until the form ended.
+   For the card to have room to travel, its column stretches to the form's
+   full height (align-self: stretch, overriding the grid's align-items:
+   start). The scroll container it sticks within is .app-content-card
+   (pageLayout.css: overflow: auto); everything above the tabs scrolls away
+   before it, so `top: 0` needs no hardcoded header offset. */
 @media (min-width: 1025px) {
   .manager-eval-tab-layout__summary {
+    align-self: stretch;
+  }
+
+  .manager-eval-tab-layout__sticky {
     position: sticky;
     top: 0;
-    align-self: start;
   }
 }
 
