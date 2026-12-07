@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Table, Typography, Button, Tabs, Modal, Tooltip, Select, message } from 'antd';
+import { Table, Typography, Button, Tabs, Modal, Tooltip, DatePicker, message } from 'antd';
 import { FileSearchOutlined, InfoCircleOutlined, LockOutlined, PlusOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import ApiService, { EditableForm, EditableFormQuestion } from '../services/apiService';
@@ -19,27 +19,26 @@ const FORM_NAMES: Record<number, string> = {
   1004: 'Overall Review',
 };
 
-// Filling window: how many months each form stays open after its review
-// period closes. HR picks it per form (saved via PUT /api/hr/forms/{id}/
-// settings); the backend returns the requirements-doc default (§4: Self 1,
-// others 2) until it's set. Not enforced yet — every form still closes on
-// the period's last day (_current_review_period_id in main.py).
-const FILL_WINDOW_OPTIONS = [1, 2, 3, 4, 5, 6].map((months) => ({
-  value: months,
-  label: `${months} ${months === 1 ? 'month' : 'months'}`,
-}));
+// Submission window: the From/To dates each form is open for. HR picks them
+// per form (saved via PUT /api/hr/forms/{id}/settings); until then the
+// backend returns the requirements-doc default (§4: from the day after the
+// review period ends, for 1 month on the Self Review and 2 on the others).
+// Not enforced yet — every form still closes on the period's last day
+// (_current_review_period_id in main.py).
+const WINDOW_DATE_FORMAT = 'DD MMM YYYY';
+
+// Picker rules (update_form_settings in main.py enforces the same): From
+// can't be in a previous year (earlier months/days of this year are fine),
+// To can't be before From, and neither calendar can be navigated back
+// before the current year. Future dates/years are open.
+const isPreviousYear = (current: dayjs.Dayjs) => current.isBefore(dayjs().startOf('year'), 'day');
+const isBeforeDate = (min: dayjs.Dayjs) => (current: dayjs.Dayjs) => current.isBefore(min, 'day');
 
 // The current half-year review period (Jan–Jun or Jul–Dec, same rule as
-// _current_review_period in main.py) and the date a form with a window of
-// `months` is due: the last day of the month that many months after the
-// period ends. E.g. Jul–Dec 2026 + 1 month → 31 Jan 2027.
-const fillWindowDates = (months: number, today = dayjs()) => {
+// _current_review_period in main.py).
+const currentReviewPeriodLabel = (today = dayjs()) => {
   const periodStart = today.month() >= 6 ? today.month(6).startOf('month') : today.month(0).startOf('month');
-  const periodEnd = periodStart.add(5, 'month').endOf('month');
-  return {
-    period: `${periodStart.format('MMM YYYY')} – ${periodEnd.format('MMM YYYY')}`,
-    due: periodEnd.add(months, 'month').endOf('month').format('D MMM YYYY'),
-  };
+  return `${periodStart.format('MMM YYYY')} – ${periodStart.add(5, 'month').format('MMM YYYY')}`;
 };
 
 const QUESTION_TYPE_LABELS: Record<string, string> = {
@@ -63,6 +62,18 @@ const Forms: React.FC = () => {
   const [editingQuestion, setEditingQuestion] = useState<EditableFormQuestion | null>(null);
   const [deletingNumber, setDeletingNumber] = useState<number | null>(null);
   const [savingWindow, setSavingWindow] = useState(false);
+  // Bumped after a failed save so the date picker remounts on the stored
+  // dates instead of keeping the range that didn't save.
+  const [windowResetCount, setWindowResetCount] = useState(0);
+  // The From/To values shown in the pickers. Saved together once both are
+  // set; To is cleared (null) when a new From makes it invalid, until HR
+  // picks it again.
+  const [windowFrom, setWindowFrom] = useState<dayjs.Dayjs | null>(null);
+  const [windowTo, setWindowTo] = useState<dayjs.Dayjs | null>(null);
+  // True only after a new From cleared To — the one case the To picker is
+  // flagged in red. Not derived from "To is empty", which is also briefly
+  // true while the stored dates load and must not show as an error.
+  const [windowToCleared, setWindowToCleared] = useState(false);
   // Hook form of Modal.confirm, so the confirm dialog picks up the app's
   // dark theme (the static Modal.confirm ignores ConfigProvider).
   const [modal, modalContextHolder] = Modal.useModal();
@@ -89,6 +100,16 @@ const Forms: React.FC = () => {
   }, []);
 
   const activeForm = forms.find((f) => f.template_id === activeTemplateId);
+
+  // Show the stored window whenever the form, its saved dates, or a failed
+  // save (windowResetCount) changes — discarding any half-picked range.
+  const storedWindowStart = activeForm?.fill_window_start;
+  const storedWindowEnd = activeForm?.fill_window_end;
+  useEffect(() => {
+    setWindowFrom(storedWindowStart ? dayjs(storedWindowStart) : null);
+    setWindowTo(storedWindowEnd ? dayjs(storedWindowEnd) : null);
+    setWindowToCleared(false);
+  }, [activeTemplateId, storedWindowStart, storedWindowEnd, windowResetCount]);
 
   // Sections already used on this form, offered as suggestions so a new
   // question lands in an existing section rather than a misspelled new one.
@@ -162,19 +183,46 @@ const Forms: React.FC = () => {
     });
   };
 
-  // Saves straight away on change; the response is the updated form.
-  const handleFillWindowChange = async (months: number) => {
+  // Saves as soon as both dates are set; the response is the updated form.
+  const saveFillWindow = async (from: dayjs.Dayjs, to: dayjs.Dayjs) => {
     if (activeTemplateId === undefined) return;
     setSavingWindow(true);
     try {
-      replaceForm(await ApiService.updateFormSettings(activeTemplateId, { fill_window_months: months }));
+      replaceForm(
+        await ApiService.updateFormSettings(activeTemplateId, {
+          fill_window_start: from.format('YYYY-MM-DD'),
+          fill_window_end: to.format('YYYY-MM-DD'),
+        })
+      );
       message.success('Submission window updated');
     } catch (err: any) {
       message.error(err?.message || 'Failed to update submission window');
       await reloadForms();
+      setWindowResetCount((count) => count + 1);
     } finally {
       setSavingWindow(false);
     }
+  };
+
+  // A new From that falls after the current To clears To and asks HR to pick
+  // it again; otherwise the window is saved straight away.
+  const handleWindowFromChange = (from: dayjs.Dayjs | null) => {
+    if (!from) return;
+    setWindowFrom(from);
+    if (windowTo && windowTo.isBefore(from, 'day')) {
+      setWindowTo(null);
+      setWindowToCleared(true);
+      message.warning('The To date is now before the From date. Select the To date again.');
+      return;
+    }
+    if (windowTo) saveFillWindow(from, windowTo);
+  };
+
+  const handleWindowToChange = (to: dayjs.Dayjs | null) => {
+    if (!to) return;
+    setWindowTo(to);
+    setWindowToCleared(false);
+    if (windowFrom) saveFillWindow(windowFrom, to);
   };
 
   const handleDelete = async (question: EditableFormQuestion) => {
@@ -344,31 +392,63 @@ const Forms: React.FC = () => {
         </Button>
       </div>
 
-      {activeForm?.fill_window_months !== undefined && (() => {
-        const months = activeForm.fill_window_months;
-        const { period, due } = fillWindowDates(months);
+      {activeForm?.fill_window_start && activeForm.fill_window_end && (() => {
+        // Neither calendar can be navigated before the current year.
+        const minNavigableDate = dayjs().startOf('year');
         return (
           <div className="forms-fill-window">
-            {/* Main line: the setting itself, read as one sentence. */}
+            {/* Main line: the setting itself. */}
             <div className="forms-fill-window__main">
               <Text strong>Submission window</Text>
-              <Select
-                size="small"
-                className="forms-fill-window__select"
-                value={months}
-                options={FILL_WINDOW_OPTIONS}
-                onChange={handleFillWindowChange}
-                loading={savingWindow}
-                disabled={savingWindow}
-                aria-label="Submission window"
-              />
-              <Text>after the review period closes</Text>
+              <span className="forms-fill-window__field">
+                <Text type="secondary">From</Text>
+                <DatePicker
+                  size="small"
+                  className="forms-fill-window__picker"
+                  format={WINDOW_DATE_FORMAT}
+                  placeholder="From date"
+                  value={windowFrom}
+                  minDate={minNavigableDate}
+                  disabledDate={isPreviousYear}
+                  allowClear={false}
+                  onChange={handleWindowFromChange}
+                  disabled={savingWindow}
+                  aria-label="Submission window from date"
+                />
+              </span>
+              <span className="forms-fill-window__field">
+                <Text type="secondary">To</Text>
+                <DatePicker
+                  size="small"
+                  className="forms-fill-window__picker"
+                  format={WINDOW_DATE_FORMAT}
+                  placeholder="Select To date"
+                  value={windowTo}
+                  minDate={minNavigableDate}
+                  // Before the From date; falls back to "previous year" until From is set.
+                  disabledDate={windowFrom ? isBeforeDate(windowFrom) : isPreviousYear}
+                  status={windowToCleared ? 'error' : undefined}
+                  allowClear={false}
+                  onChange={handleWindowToChange}
+                  disabled={savingWindow}
+                  aria-label="Submission window to date"
+                />
+              </span>
+              {windowToCleared && (
+                <Text type="danger" className="forms-fill-window__error">
+                  Select the To date again
+                </Text>
+              )}
             </div>
-            {/* Secondary line: what that window means for the current period. */}
+            {/* Secondary line: context for the dates above. */}
             <div className="forms-fill-window__meta">
-              <Text type="secondary">Review period: {period}</Text>
-              <span className="forms-fill-window__dot" aria-hidden="true">·</span>
-              <Text type="secondary">Submission deadline: {due}</Text>
+              <Text type="secondary">Review period: {currentReviewPeriodLabel()}</Text>
+              {windowFrom && windowTo && (
+                <>
+                  <span className="forms-fill-window__dot" aria-hidden="true">·</span>
+                  <Text type="secondary">{windowTo.diff(windowFrom, 'day') + 1} days</Text>
+                </>
+              )}
               <Tooltip title="Not enforced yet: the app still closes each review period on its last day.">
                 <InfoCircleOutlined className="forms-fill-window__info" aria-label="Not enforced yet" tabIndex={0} />
               </Tooltip>

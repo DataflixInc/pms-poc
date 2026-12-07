@@ -66,13 +66,37 @@ const ReviewStatusRow: React.FC<{
   color: string;
   label: string;
   count: number | string;
-}> = ({ icon, color, label, count }) => (
-  <div className="review-status-row">
-    <span className="review-status-row-icon" style={{ color }}>{icon}</span>
-    <span className="review-status-row-label">{label}</span>
-    <span className="review-status-row-count" style={{ color }}>{count}</span>
-  </div>
-);
+  // Opt-in: only callers that pass onClick (the HR dashboard) get a clickable
+  // row; without it the markup is exactly the plain row other pages use.
+  onClick?: () => void;
+  active?: boolean;
+}> = ({ icon, color, label, count, onClick, active }) => {
+  const content = (
+    <>
+      <span className="review-status-row-icon" style={{ color }}>{icon}</span>
+      <span className="review-status-row-label">{label}</span>
+      <span className="review-status-row-count" style={{ color }}>{count}</span>
+    </>
+  );
+  if (!onClick) return <div className="review-status-row">{content}</div>;
+  return (
+    <div
+      className={`review-status-row review-status-row--clickable${active ? ' review-status-row--active' : ''}`}
+      role="button"
+      tabIndex={0}
+      aria-pressed={!!active}
+      onClick={onClick}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          onClick();
+        }
+      }}
+    >
+      {content}
+    </div>
+  );
+};
 
 export interface ReviewStatusCardProps {
   icon: React.ReactNode;
@@ -84,6 +108,11 @@ export interface ReviewStatusCardProps {
   submittedLabel?: string;
   pendingCount: number | string;
   pendingLabel?: string;
+  // Optional click-through on the two counts (HR dashboard filter). Omit all
+  // three and the card renders as before.
+  onSubmittedClick?: () => void;
+  onPendingClick?: () => void;
+  activeRow?: 'submitted' | 'pending' | null;
 }
 
 // Generic "submitted vs. not submitted" breakdown card — header (icon,
@@ -101,6 +130,9 @@ export const ReviewStatusCard: React.FC<ReviewStatusCardProps> = ({
   submittedLabel = 'Submitted',
   pendingCount,
   pendingLabel = 'Not Submitted',
+  onSubmittedClick,
+  onPendingClick,
+  activeRow = null,
 }) => (
   <ManagerOverviewCard>
     <div className="review-status-header">
@@ -119,12 +151,16 @@ export const ReviewStatusCard: React.FC<ReviewStatusCardProps> = ({
         color="var(--color-success, #4ADE80)"
         label={submittedLabel}
         count={submittedCount}
+        onClick={onSubmittedClick}
+        active={activeRow === 'submitted'}
       />
       <ReviewStatusRow
         icon={<ClockCircleOutlined />}
         color="var(--color-warning, #F0C97A)"
         label={pendingLabel}
         count={pendingCount}
+        onClick={onPendingClick}
+        active={activeRow === 'pending'}
       />
     </div>
   </ManagerOverviewCard>

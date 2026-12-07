@@ -282,9 +282,12 @@ export interface EditableForm {
   template_id: number;
   title?: string;
   header_title?: string;
-  // Months the form stays open after its review period closes (set by HR on
-  // the Forms page; defaults from the requirements doc). Not enforced yet.
-  fill_window_months?: number;
+  // Submission window From/To dates (ISO "YYYY-MM-DD", inclusive), set by HR
+  // on the Forms page. Until set, the backend returns the requirements-doc
+  // default range and fill_window_is_default is true. Not enforced yet.
+  fill_window_start?: string;
+  fill_window_end?: string;
+  fill_window_is_default?: boolean;
   questions: EditableFormQuestion[];
 }
 
@@ -739,7 +742,10 @@ class ApiService {
 
   // Form-level settings (today just the filling window). Returns the
   // updated form, like the question endpoints.
-  static async updateFormSettings(templateId: number, settings: { fill_window_months: number }): Promise<EditableForm> {
+  static async updateFormSettings(
+    templateId: number,
+    settings: { fill_window_start: string; fill_window_end: string }
+  ): Promise<EditableForm> {
     return this.makeRequest(`/api/hr/forms/${encodeURIComponent(templateId)}/settings`, {
       method: 'PUT',
       body: JSON.stringify(settings),

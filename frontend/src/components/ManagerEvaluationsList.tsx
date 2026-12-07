@@ -25,6 +25,25 @@ interface ManagerEvaluationRow extends TeamMemberSubmission {
   selfEvalSubmitted: boolean;
 }
 
+type StatusCard = 'self' | 'manager';
+type StatusState = 'submitted' | 'pending';
+interface StatusFilter {
+  card: StatusCard;
+  state: StatusState;
+}
+
+// "Submitted" for the manager card means a submitted, non-rejected evaluation
+// (a rejected one counts as pending: it's waiting on the manager).
+const STATUS_PREDICATES: Record<StatusCard, (row: ManagerEvaluationRow) => boolean> = {
+  self: (row) => row.selfEvalSubmitted,
+  manager: (row) => row.managerEvalStatus === 'submitted',
+};
+
+const STATUS_FILTER_LABELS: Record<StatusCard, { title: string; submitted: string; pending: string }> = {
+  self: { title: 'Self Reviews', submitted: 'Submitted', pending: 'Not Submitted' },
+  manager: { title: 'Manager Reviews', submitted: 'Submitted', pending: 'Not Submitted' },
+};
+
 const EmptyManagerEvaluationsState: React.FC = () => (
   <div className="team-empty-state">
     <div className="team-empty-icon">
@@ -48,6 +67,11 @@ const ManagerEvaluationsList: React.FC = () => {
   const [selectedReviewPeriod, setSelectedReviewPeriod] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Status picked by clicking a count on a review card; null = show everyone.
+  // Narrows only the table — the card counts keep counting every reportee.
+  const [statusFilter, setStatusFilter] = useState<StatusFilter | null>(null);
+  // Controlled so any filter change can send the table back to page 1.
+  const [currentPage, setCurrentPage] = useState(1);
   // Guards against React StrictMode's dev-only double-invoke of effects —
   // without this, all API calls below fire twice on every mount.
   const hasFetchedRef = useRef(false);
@@ -133,10 +157,24 @@ const ManagerEvaluationsList: React.FC = () => {
 
   const totalCount = rows.length;
   // A rejected evaluation counts as pending: it's waiting on the manager.
-  const submittedCount = rows.filter((row) => row.managerEvalStatus === 'submitted').length;
+  const submittedCount = rows.filter(STATUS_PREDICATES.manager).length;
   const notSubmittedCount = totalCount - submittedCount;
-  const selfReviewSubmittedCount = rows.filter((row) => row.selfEvalSubmitted).length;
+  const selfReviewSubmittedCount = rows.filter(STATUS_PREDICATES.self).length;
   const selfReviewPendingCount = totalCount - selfReviewSubmittedCount;
+
+  const applyStatus = (card: StatusCard, state: StatusState) => {
+    setStatusFilter((current) => (current?.card === card && current.state === state ? null : { card, state }));
+    setCurrentPage(1);
+  };
+  const clearStatus = () => {
+    setStatusFilter(null);
+    setCurrentPage(1);
+  };
+  const activeRowFor = (card: StatusCard): StatusState | null =>
+    statusFilter?.card === card ? statusFilter.state : null;
+  const tableRows = statusFilter
+    ? rows.filter((row) => STATUS_PREDICATES[statusFilter.card](row) === (statusFilter.state === 'submitted'))
+    : rows;
 
   const columns = [
     {
@@ -251,7 +289,11 @@ const ManagerEvaluationsList: React.FC = () => {
               allowClear={selectedReviewPeriod !== undefined}
               style={{ minWidth: 240 }}
               value={selectedReviewPeriod ?? ALL_OPTION}
-              onChange={(value) => setSelectedReviewPeriod(value === ALL_OPTION ? undefined : value)}
+              onChange={(value) => {
+                setSelectedReviewPeriod(value === ALL_OPTION ? undefined : value);
+                // Different period, different counts — drop any status filter.
+                clearStatus();
+              }}
               options={[
                 { value: ALL_OPTION, label: 'All Periods' },
                 ...reviewPeriods.map((period) => ({
@@ -290,6 +332,9 @@ const ManagerEvaluationsList: React.FC = () => {
             iconBackground="#22C55E"
             submittedCount={selfReviewSubmittedCount}
             pendingCount={selfReviewPendingCount}
+            onSubmittedClick={() => applyStatus('self', 'submitted')}
+            onPendingClick={() => applyStatus('self', 'pending')}
+            activeRow={activeRowFor('self')}
           />
         </Col>
         <Col xs={24} sm={12} lg={8}>
@@ -300,9 +345,10 @@ const ManagerEvaluationsList: React.FC = () => {
             iconColor="#FFFFFF"
             iconBackground="var(--color-primary, #6666D1)"
             submittedCount={submittedCount}
-            submittedLabel="Completed"
             pendingCount={notSubmittedCount}
-            pendingLabel="Not Completed"
+            onSubmittedClick={() => applyStatus('manager', 'submitted')}
+            onPendingClick={() => applyStatus('manager', 'pending')}
+            activeRow={activeRowFor('manager')}
           />
         </Col>
       </Row>
@@ -311,10 +357,22 @@ const ManagerEvaluationsList: React.FC = () => {
         {rows.length === 0 ? (
           <EmptyManagerEvaluationsState />
         ) : (
+          <>
+          {statusFilter && (
+            <div className="review-status-filter">
+              <span>
+                Showing {STATUS_FILTER_LABELS[statusFilter.card].title} ·{' '}
+                {STATUS_FILTER_LABELS[statusFilter.card][statusFilter.state]} ·{' '}
+                <Button type="link" size="small" className="hike-distribution__clear" onClick={clearStatus}>
+                  Clear
+                </Button>
+              </span>
+            </div>
+          )}
           <Table
             className="team-table scrollable-team-table"
             columns={columns}
-            dataSource={rows}
+            dataSource={tableRows}
             rowKey={(record) => record.employee_id || record.email}
             // A truthy scroll.y is what makes antd split the header into its
             // own fixed row with the body scrolling separately underneath —
@@ -324,9 +382,12 @@ const ManagerEvaluationsList: React.FC = () => {
             scroll={{ y: 240 }}
             pagination={{
               pageSize: 10,
+              current: currentPage,
+              onChange: setCurrentPage,
               showTotal: (total, range) => `Showing ${range[0]}–${range[1]} of ${total} employees`,
             }}
           />
+          </>
         )}
       </div>
     </div>

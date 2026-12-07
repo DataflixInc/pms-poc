@@ -68,6 +68,30 @@ interface HikeDistributionBarProps {
   onSelect: (band: HikeBand | null) => void;
 }
 
+// Review cards whose Submitted / Pending counts filter the table when
+// clicked. "Submitted" means the review was submitted for the viewed period
+// (for Overall Review: the CDO's final approval).
+type StatusCard = 'self' | 'manager' | 'hr' | 'overall';
+type StatusState = 'submitted' | 'pending';
+interface StatusFilter {
+  card: StatusCard;
+  state: StatusState;
+}
+
+const STATUS_PREDICATES: Record<StatusCard, (employee: HREmployee) => boolean> = {
+  self: (employee) => employee.self_assessment.submitted,
+  manager: (employee) => employee.manager_evaluation.submitted,
+  hr: (employee) => employee.hr_evaluation.submitted,
+  overall: (employee) => employee.overall_review.submitted,
+};
+
+const STATUS_FILTER_LABELS: Record<StatusCard, { title: string; submitted: string; pending: string }> = {
+  self: { title: 'Self Reviews', submitted: 'Submitted', pending: 'Not Submitted' },
+  manager: { title: 'Manager Reviews', submitted: 'Submitted', pending: 'Not Submitted' },
+  hr: { title: 'HR Reviews', submitted: 'Submitted', pending: 'Not Submitted' },
+  overall: { title: 'Overall Reviews', submitted: 'Submitted', pending: 'Not Submitted' },
+};
+
 // Clickable hike distribution: one bar split into a segment per band (width
 // ∝ employee count, empty bands hidden), a legend below, and the active
 // filter on the right. Clicking a segment filters the table to that band;
@@ -267,6 +291,7 @@ const HRDashboard: React.FC = () => {
   const handleReviewPeriodChange = (value: string) => {
     // A different period means different scores, so drop any band filter.
     applyBand(null);
+    setStatusFilter(null);
     setSearchParams(value === dashboardResponse?.current_review_period_id ? {} : { review_period_id: value });
   };
 
@@ -298,22 +323,42 @@ const HRDashboard: React.FC = () => {
     const groups = groupByHikeBand(filteredEmployees);
     return Object.fromEntries(HIKE_BAND_ORDER.map((band) => [band, groups[band].length])) as Record<HikeBand, number>;
   }, [filteredEmployees]);
-  const tableEmployees = useMemo(
-    () =>
-      selectedBand === null
-        ? filteredEmployees
-        : filteredEmployees.filter((employee) => employeeHikeBand(employee) === selectedBand),
-    [filteredEmployees, selectedBand]
-  );
-
   // The roster is fetched for exactly the selected period (see
   // get_hr_employees in main.py), so "submitted" already means "submitted
   // for this period".
-  const isSelfAssessmentSubmittedForPeriod = (employee: HREmployee) => employee.self_assessment.submitted;
+  const isSelfAssessmentSubmittedForPeriod = STATUS_PREDICATES.self;
 
-  const isManagerEvaluationSubmittedForPeriod = (employee: HREmployee) => employee.manager_evaluation.submitted;
+  const isManagerEvaluationSubmittedForPeriod = STATUS_PREDICATES.manager;
 
-  const isHREvaluationSubmittedForPeriod = (employee: HREmployee) => employee.hr_evaluation.submitted;
+  const isHREvaluationSubmittedForPeriod = STATUS_PREDICATES.hr;
+
+  // Status picked by clicking a count on a review card; null = no status
+  // filter. Narrows only the table (like the hike band): the card counts keep
+  // counting the whole manager-filtered roster so they don't shift.
+  const [statusFilter, setStatusFilter] = useState<StatusFilter | null>(null);
+  const applyStatus = (card: StatusCard, state: StatusState) => {
+    setStatusFilter((current) => (current?.card === card && current.state === state ? null : { card, state }));
+    setCurrentPage(1);
+  };
+  const clearStatus = () => {
+    setStatusFilter(null);
+    setCurrentPage(1);
+  };
+  const activeRowFor = (card: StatusCard): StatusState | null =>
+    statusFilter?.card === card ? statusFilter.state : null;
+
+  const tableEmployees = useMemo(() => {
+    let result =
+      selectedBand === null
+        ? filteredEmployees
+        : filteredEmployees.filter((employee) => employeeHikeBand(employee) === selectedBand);
+    if (statusFilter) {
+      const isSubmitted = STATUS_PREDICATES[statusFilter.card];
+      const wantSubmitted = statusFilter.state === 'submitted';
+      result = result.filter((employee) => isSubmitted(employee) === wantSubmitted);
+    }
+    return result;
+  }, [filteredEmployees, selectedBand, statusFilter]);
 
   if (loading) {
     return <FormLoadingState />;
@@ -332,7 +377,7 @@ const HRDashboard: React.FC = () => {
   const hrEvalPendingCount = totalCount - hrEvalSubmittedCount;
   // Overall Review = the CDO's final approval (same flag as the Overall
   // Status column's last step).
-  const overallReviewApprovedCount = filteredEmployees.filter((employee) => employee.overall_review.submitted).length;
+  const overallReviewApprovedCount = filteredEmployees.filter(STATUS_PREDICATES.overall).length;
   const overallReviewPendingCount = totalCount - overallReviewApprovedCount;
 
   const columns = [
@@ -505,6 +550,7 @@ const HRDashboard: React.FC = () => {
               value={selectedManagerId ?? ALL_OPTION}
               onChange={(value) => {
                 setSelectedManagerId(value === ALL_OPTION ? undefined : value);
+                setStatusFilter(null);
                 setCurrentPage(1);
               }}
               options={[
@@ -543,6 +589,9 @@ const HRDashboard: React.FC = () => {
             iconBackground="#22C55E"
             submittedCount={selfAssessmentSubmittedCount}
             pendingCount={selfAssessmentPendingCount}
+            onSubmittedClick={() => applyStatus('self', 'submitted')}
+            onPendingClick={() => applyStatus('self', 'pending')}
+            activeRow={activeRowFor('self')}
           />
         </Col>
         <Col xs={24} sm={12} md={8} className="hr-dashboard__card-col">
@@ -553,9 +602,10 @@ const HRDashboard: React.FC = () => {
             iconColor="#FFFFFF"
             iconBackground="var(--color-primary, #6666D1)"
             submittedCount={managerEvalSubmittedCount}
-            submittedLabel="Completed"
             pendingCount={managerEvalPendingCount}
-            pendingLabel="Not Completed"
+            onSubmittedClick={() => applyStatus('manager', 'submitted')}
+            onPendingClick={() => applyStatus('manager', 'pending')}
+            activeRow={activeRowFor('manager')}
           />
         </Col>
         <Col xs={24} sm={12} md={8} className="hr-dashboard__card-col">
@@ -566,9 +616,10 @@ const HRDashboard: React.FC = () => {
             iconColor="#FFFFFF"
             iconBackground="var(--color-accent, #5DD3E8)"
             submittedCount={hrEvalSubmittedCount}
-            submittedLabel="Completed"
             pendingCount={hrEvalPendingCount}
-            pendingLabel="Not Completed"
+            onSubmittedClick={() => applyStatus('hr', 'submitted')}
+            onPendingClick={() => applyStatus('hr', 'pending')}
+            activeRow={activeRowFor('hr')}
           />
         </Col>
         <Col xs={24} sm={12} md={8} className="hr-dashboard__card-col">
@@ -579,9 +630,10 @@ const HRDashboard: React.FC = () => {
             iconColor="#FFFFFF"
             iconBackground="#F59E0B"
             submittedCount={overallReviewApprovedCount}
-            submittedLabel="Approved"
             pendingCount={overallReviewPendingCount}
-            pendingLabel="Not Approved"
+            onSubmittedClick={() => applyStatus('overall', 'submitted')}
+            onPendingClick={() => applyStatus('overall', 'pending')}
+            activeRow={activeRowFor('overall')}
           />
         </Col>
       </Row>
@@ -604,6 +656,17 @@ const HRDashboard: React.FC = () => {
             selectedBand={selectedBand}
             onSelect={applyBand}
           />
+          {statusFilter && (
+            <div className="review-status-filter">
+              <span>
+                Showing {STATUS_FILTER_LABELS[statusFilter.card].title} ·{' '}
+                {STATUS_FILTER_LABELS[statusFilter.card][statusFilter.state]} ·{' '}
+                <Button type="link" size="small" className="hike-distribution__clear" onClick={clearStatus}>
+                  Clear
+                </Button>
+              </span>
+            </div>
+          )}
           <Table
             className="team-table scrollable-team-table"
             columns={columns}
@@ -620,14 +683,25 @@ const HRDashboard: React.FC = () => {
               showTotal: (total, range) => `Showing ${range[0]}–${range[1]} of ${total} employees`,
             }}
             locale={{
-              // Only reachable when a selected band has no one left after a
-              // Manager change (empty bands have no segment to click).
+              // Reachable when a selected band has no one left after a
+              // Manager change, or when the band and status filters together
+              // match nobody.
               emptyText: (
                 <EmptyHRState
-                  title="No employees in the selected hike band"
-                  description="No employee in this view has an Overall Score in this band."
+                  title={statusFilter ? 'No employees match the selected filters' : 'No employees in the selected hike band'}
+                  description={
+                    statusFilter
+                      ? 'No employee in this view matches the selected hike band and review status.'
+                      : 'No employee in this view has an Overall Score in this band.'
+                  }
                   action={
-                    <Button type="primary" onClick={() => applyBand(null)}>
+                    <Button
+                      type="primary"
+                      onClick={() => {
+                        applyBand(null);
+                        setStatusFilter(null);
+                      }}
+                    >
                       Show all
                     </Button>
                   }

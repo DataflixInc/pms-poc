@@ -116,6 +116,42 @@
   font-size: 16px;
 }
 
+/* Submitted / pending rows that filter the employee table (opt-in via
+   onSubmittedClick / onPendingClick on ReviewStatusCard). */
+.hr-dashboard .review-status-row--clickable {
+  margin: 0 -8px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.hr-dashboard .review-status-row--clickable:hover {
+  background-color: rgba(255, 255, 255, 0.06);
+}
+
+.hr-dashboard .review-status-row--clickable:focus-visible {
+  outline: 2px solid var(--color-primary, #6666D1);
+  outline-offset: 1px;
+}
+
+.hr-dashboard .review-status-row--active {
+  background-color: rgba(102, 102, 209, 0.22);
+}
+
+.hr-dashboard .review-status-row--active .review-status-row-label {
+  font-weight: 600;
+}
+
+.hr-dashboard .review-status-filter {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+
 /* ---- Hike distribution bar (inside the table card, above the header) ----
    Segment colours come from HIKE_BAND_DISPLAY (utils/hikeBrackets.ts) as
    inline styles; only layout and states live here. */

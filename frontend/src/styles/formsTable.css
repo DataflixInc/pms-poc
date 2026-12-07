@@ -146,8 +146,20 @@
   gap: 6px 10px;
 }
 
-.forms-fill-window__select {
-  width: 120px;
+/* "From [date]" / "To [date]" pairs; each label stays beside its picker. */
+.forms-fill-window__field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Wide enough to show a full "05 Dec 2026" without truncation. */
+.forms-fill-window__picker {
+  width: 140px;
+}
+
+.forms-fill-window__error {
+  font-size: 13px;
 }
 
 .forms-fill-window__meta {

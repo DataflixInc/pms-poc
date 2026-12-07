@@ -5,7 +5,8 @@ import os
 import re
 import time
 from collections import deque
-from datetime import datetime
+import calendar
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Literal, Optional
 
 from dotenv import load_dotenv
@@ -1872,18 +1873,38 @@ EDITABLE_TEMPLATE_IDS = (
     OVERALL_REVIEW_TEMPLATE_ID,
 )
 
-# How many months each form stays open after its review period closes —
-# defaults from the requirements doc (§4 Review Period and Calendar Rules),
-# used until HR sets a form's own value on the Forms page (stored on the
-# template document as fill_window_months). Shown on the Forms page only:
-# not enforced yet — submissions still go to the current period.
+# Each form's submission window is a From/To date range HR picks on the Forms
+# page (stored on the template document as fill_window_start/fill_window_end,
+# ISO dates). Until a form has its own range, it defaults to the requirements
+# doc's rule (§4 Review Period and Calendar Rules): open the day after the
+# current review period ends, for this many months (or the legacy
+# fill_window_months value, if one was saved before dates replaced it).
+# Shown on the Forms page only: not enforced yet — submissions still go to
+# the current period.
 DEFAULT_FILL_WINDOW_MONTHS = {
     SELF_EVALUATION_TEMPLATE_ID: 1,
     MANAGER_EVALUATION_TEMPLATE_ID: 2,
     HR_EVALUATION_TEMPLATE_ID: 2,
     OVERALL_REVIEW_TEMPLATE_ID: 2,
 }
-MAX_FILL_WINDOW_MONTHS = 6
+
+
+def _current_review_period_end(today: Optional[date] = None) -> date:
+    # Last day of the current half-year review period (Jan–Jun / Jul–Dec,
+    # same split as _current_review_period).
+    today = today or datetime.now().date()
+    return date(today.year, 12, 31) if today.month >= 7 else date(today.year, 6, 30)
+
+
+def _default_fill_window(document: dict) -> tuple:
+    # (start, end) of a form's default window: the day after the current
+    # period ends, through the last day of the month `months` later.
+    months = document.get("fill_window_months") or DEFAULT_FILL_WINDOW_MONTHS.get(document["template_id"], 1)
+    period_end = _current_review_period_end()
+    month_index = period_end.month - 1 + months
+    year, month = period_end.year + month_index // 12, month_index % 12 + 1
+    end = date(year, month, calendar.monthrange(year, month)[1])
+    return period_end + timedelta(days=1), end
 
 # Questions the app finds by their exact wording — auto-filled on the forms
 # (see AUTO_FILLED_QUESTION_TEXTS in selfassesment.tsx/ManagerEvaluation.tsx)
@@ -2042,10 +2063,25 @@ def _form_editor_response(document: dict) -> Dict[str, Any]:
         "template_id": document["template_id"],
         "title": document.get("title"),
         "header_title": document.get("header_title"),
-        "fill_window_months": document.get(
-            "fill_window_months", DEFAULT_FILL_WINDOW_MONTHS.get(document["template_id"])
-        ),
+        **_fill_window_response(document),
         "questions": questions,
+    }
+
+
+def _fill_window_response(document: dict) -> Dict[str, Any]:
+    # The form's saved From/To dates, or its default range if HR hasn't set
+    # one. fill_window_is_default lets the Forms page say which it's showing.
+    if document.get("fill_window_start") and document.get("fill_window_end"):
+        return {
+            "fill_window_start": document["fill_window_start"],
+            "fill_window_end": document["fill_window_end"],
+            "fill_window_is_default": False,
+        }
+    start, end = _default_fill_window(document)
+    return {
+        "fill_window_start": start.isoformat(),
+        "fill_window_end": end.isoformat(),
+        "fill_window_is_default": True,
     }
 
 
@@ -2135,7 +2171,9 @@ def _find_question(document: dict, question_number: int) -> dict:
 
 
 class FormSettingsRequest(BaseModel):
-    fill_window_months: int = Field(ge=1, le=MAX_FILL_WINDOW_MONTHS)
+    # Submission window, From and To inclusive (ISO dates, e.g. "2027-01-01").
+    fill_window_start: date
+    fill_window_end: date
 
 
 @app.put("/api/hr/forms/{template_id}/settings")
@@ -2149,8 +2187,18 @@ async def update_form_settings(
     # window. Never touches questions, so nothing is re-scored.
     user = await _get_current_user(request, authorization)
     _require_hr_editor(user)
+    # Same rules as the Forms page pickers: From can't be in a previous year
+    # (earlier months/days of this year are allowed) and To can't be before
+    # From. A From that is already stored is accepted unchanged, so HR can
+    # still move the To date of a window carried over from last year.
     document = await _load_editable_template(request, template_id)
-    document["fill_window_months"] = payload.fill_window_months
+    start_unchanged = document.get("fill_window_start") == payload.fill_window_start.isoformat()
+    if payload.fill_window_start.year < datetime.now().year and not start_unchanged:
+        raise HTTPException(status_code=400, detail="The From date can't be in a previous year.")
+    if payload.fill_window_end < payload.fill_window_start:
+        raise HTTPException(status_code=400, detail="The To date can't be before the From date.")
+    document["fill_window_start"] = payload.fill_window_start.isoformat()
+    document["fill_window_end"] = payload.fill_window_end.isoformat()
     return _form_editor_response(await _replace_template(request, document))
 
 
