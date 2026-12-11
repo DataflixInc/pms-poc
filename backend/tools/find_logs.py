@@ -1,105 +1,115 @@
-"""Search the API-call log archive in Azure Blob Storage.
+"""Search the API-call log records stored in Cosmos DB (container api_logs).
 
-Usage (run from the backend folder; reads the same LOG_STORAGE_* settings as the app, incl. .env):
+Usage (run from the backend folder; reads the same COSMOS_* settings as the app, incl. .env):
 
-    python tools/find_logs.py --request-id 3f9c...            # one call, by the ID shown to the user
+    python tools/find_logs.py --request-id 1042               # one call, by the number shown to the user
+                                                              # (numbers are per --env; "tmp-..." IDs
+                                                              # appear if the counter was unreachable)
     python tools/find_logs.py --date 2026-12-11 --failures    # all failures that day
+    python tools/find_logs.py --in-progress                   # calls that arrived but have no response
+                                                              # recorded (still running, or crashed/hung)
     python tools/find_logs.py --date 2026-12-11 --hour 14 --user jane@dataflix.com
     python tools/find_logs.py --date 2026-12-11 --endpoint /api/hr --status-code 500 --full
 
---date defaults to today (UTC). With --request-id and no --date, today and
-yesterday are searched. --env defaults to ENVIRONMENT (or "development").
-Output is one summary line per record; --full prints whole JSON records.
+--date (UTC) defaults to today, except with --request-id, which searches every
+retained day. --env defaults to ENVIRONMENT (or "development"). Output is one
+summary line per record, oldest first; --full prints whole JSON records.
+
+The same filters work as SQL in the Azure Portal (Data Explorer > api_logs), e.g.
+    SELECT * FROM c WHERE c.request_id = "1042" AND c.environment = "production"
+(request_id is stored as text; the request_id_counter:<env> document in the same
+container is the counter itself - leave it alone.)
 """
 
 import argparse
 import json
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
-
-def _container():
-    from azure.storage.blob import BlobServiceClient
-
-    conn = os.environ.get("LOG_STORAGE_CONNECTION_STRING", "").strip()
-    account_url = os.environ.get("LOG_STORAGE_ACCOUNT_URL", "").strip()
-    if conn:
-        service = BlobServiceClient.from_connection_string(conn)
-    elif account_url:
-        from azure.identity import DefaultAzureCredential
-
-        service = BlobServiceClient(account_url=account_url, credential=DefaultAzureCredential())
-    else:
-        sys.exit("Set LOG_STORAGE_CONNECTION_STRING or LOG_STORAGE_ACCOUNT_URL (see .env.example).")
-    return service.get_container_client(os.environ.get("LOG_CONTAINER", "api-logs") or "api-logs")
-
-
-def _matches(rec: dict, args) -> bool:
-    if args.request_id and rec.get("request_id") != args.request_id:
-        return False
-    if args.failures and rec.get("status") != "FAILURE":
-        return False
-    if args.status_code and rec.get("status_code") != args.status_code:
-        return False
-    if args.user and (rec.get("user_id") or "").lower() != args.user.lower():
-        return False
-    if args.endpoint and args.endpoint not in (rec.get("api_endpoint") or ""):
-        return False
-    return True
+_SUMMARY_FIELDS = (
+    "request_time", "status", "status_code", "http_method", "api_endpoint",
+    "duration_ms", "user_id", "request_id", "message",
+)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--request-id")
     parser.add_argument("--date", help="UTC date, YYYY-MM-DD")
-    parser.add_argument("--hour", type=int, help="UTC hour 0-23 (narrows the blobs read)")
+    parser.add_argument("--hour", type=int, help="UTC hour 0-23 (needs --date)")
     parser.add_argument("--env", default=os.environ.get("ENVIRONMENT", "development"))
     parser.add_argument("--failures", action="store_true", help="only status=FAILURE")
+    parser.add_argument("--in-progress", action="store_true", help="only status=IN_PROGRESS (no response recorded yet)")
     parser.add_argument("--status-code", type=int)
     parser.add_argument("--user", help="user_id (email)")
     parser.add_argument("--endpoint", help="substring of api_endpoint")
     parser.add_argument("--full", action="store_true", help="print full JSON records")
     args = parser.parse_args()
 
-    today = datetime.now(timezone.utc).date()
-    if args.date:
-        days = [datetime.strptime(args.date, "%Y-%m-%d").date()]
-    elif args.request_id:
-        days = [today, today - timedelta(days=1)]
-    else:
-        days = [today]
+    if args.hour is not None and not args.date:
+        parser.error("--hour needs --date")
+    if args.hour is not None and not 0 <= args.hour <= 23:
+        parser.error("--hour must be 0-23")
 
-    container = _container()
-    env = "".join(c if c.isalnum() or c in "_-" else "_" for c in args.env)
-    found = 0
-    for day in days:
-        prefix = f"logs/{env}/{day:%Y/%m/%d}/"
-        if args.hour is not None:
-            prefix += f"{args.hour:02d}-"
-        for blob in container.list_blobs(name_starts_with=prefix):
-            text = container.get_blob_client(blob.name).download_blob().readall().decode("utf-8")
-            for line in text.splitlines():
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if not _matches(rec, args):
-                    continue
-                found += 1
-                if args.full:
-                    print(json.dumps(rec, indent=2, ensure_ascii=False))
-                else:
-                    print(
-                        f"{rec.get('request_time')} {rec.get('status'):7} {rec.get('status_code')} "
-                        f"{rec.get('http_method')} {rec.get('api_endpoint')} {rec.get('duration_ms')}ms "
-                        f"user={rec.get('user_id') or '-'} id={rec.get('request_id')} | {rec.get('message')}"
-                    )
-    print(f"-- {found} record(s)", file=sys.stderr)
+    date = args.date
+    if date:
+        datetime.strptime(date, "%Y-%m-%d")  # validate
+    elif not args.request_id:
+        date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    where = ["c.environment = @env"]
+    params = [{"name": "@env", "value": args.env}]
+    if args.request_id:
+        where.append("c.request_id = @rid")
+        params.append({"name": "@rid", "value": args.request_id})
+    if date:
+        prefix = f"{date}T{args.hour:02d}" if args.hour is not None else date
+        where.append("STARTSWITH(c.request_time, @prefix)")
+        params.append({"name": "@prefix", "value": prefix})
+    if args.failures:
+        where.append('c.status = "FAILURE"')
+    if args.in_progress:
+        where.append('c.status = "IN_PROGRESS"')
+    if args.status_code is not None:
+        where.append("c.status_code = @sc")
+        params.append({"name": "@sc", "value": args.status_code})
+    if args.user:
+        where.append("c.user_id = @user")
+        params.append({"name": "@user", "value": args.user})
+    if args.endpoint:
+        where.append("CONTAINS(c.api_endpoint, @ep)")
+        params.append({"name": "@ep", "value": args.endpoint})
+
+    select = "c" if args.full else ", ".join(f"c.{f}" for f in _SUMMARY_FIELDS)
+    query = f"SELECT {select} FROM c WHERE {' AND '.join(where)}"
+
+    from cosmos_client import get_sync_database
+
+    container = get_sync_database().get_container_client(os.environ.get("LOG_CONTAINER", "api_logs") or "api_logs")
+    options = {"query": query, "parameters": params}
+    if date and args.hour is not None:
+        # One hour = one partition, so this stays a single-partition (cheap) query.
+        options["partition_key"] = f"{args.env}:{date}-{args.hour:02d}"
+    else:
+        options["enable_cross_partition_query"] = True
+
+    records = sorted(container.query_items(**options), key=lambda r: r.get("request_time") or "")
+    for rec in records:
+        if args.full:
+            print(json.dumps({k: v for k, v in rec.items() if not k.startswith("_")}, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"{rec.get('request_time')} {str(rec.get('status')):11} {rec.get('status_code') or '-'} "
+                f"{rec.get('http_method')} {rec.get('api_endpoint')} "
+                f"{'-' if rec.get('duration_ms') is None else str(rec.get('duration_ms')) + 'ms'} "
+                f"user={rec.get('user_id') or '-'} id={rec.get('request_id')} | {rec.get('message')}"
+            )
+    print(f"-- {len(records)} record(s)", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -91,9 +91,10 @@ async def lifespan(app: FastAPI):
     app.state.templates_cache = await _load_templates_cache(database)
     app.state.templates_loaded_at = time.monotonic()
 
-    # Archives one record per API call to blob storage (no-op unless
-    # LOG_STORAGE_* is configured). Never raises: logging must not stop startup.
-    await start_log_writer()
+    # Stores one record per API call in the api_logs container (created on
+    # first start, see api_logger.py). Never raises: logging must not stop
+    # startup. Turn off with API_LOG_ENABLED=false.
+    await start_log_writer(database)
 
     yield
 

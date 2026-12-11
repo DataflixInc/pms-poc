@@ -7,5 +7,3 @@ aiohttp==3.12.15
 python-dotenv==1.0.0
 pyjwt[crypto]==2.8.0
 sendgrid==6.11.0
-azure-storage-blob==12.24.0
-azure-identity==1.19.0
