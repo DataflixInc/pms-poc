@@ -27,3 +27,6 @@ backend/backend.zip
 .idea/
 .DS_Store
 Thumbs.db
+
+# Load-test kit: kept locally only, not in the repo
+loadtest/

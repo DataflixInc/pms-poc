@@ -1,3 +1,0 @@
-# Install together with the backend's own requirements:
-#   pip install -r ../backend/requirements.txt -r requirements.txt
-locust==2.32.4
