@@ -30,3 +30,6 @@ Thumbs.db
 
 # Load-test kit: kept locally only, not in the repo
 loadtest/
+
+# Deployment notes: kept locally only, not in the repo
+DEPLOYMENT.md
