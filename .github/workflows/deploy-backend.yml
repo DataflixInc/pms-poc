@@ -1,0 +1,107 @@
+# Builds and deploys the FastAPI backend (backend/) to the dev App Service.
+# Runs on every push to main that touches backend/, or manually from the
+# Actions tab. All app-specific values come from the GitHub "dev"
+# environment — see DEPLOYMENT.md.
+name: Deploy backend (dev)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - ".github/workflows/deploy-backend.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two backend deploys at once; a newer push waits for the current one.
+concurrency:
+  group: deploy-backend-dev
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: dev
+      url: ${{ vars.REACT_APP_API_URL }}/health
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Check required settings
+        env:
+          APP_NAME: ${{ vars.AZURE_BACKEND_APP_NAME }}
+          API_URL: ${{ vars.REACT_APP_API_URL }}
+          HAS_PROFILE: ${{ secrets.AZURE_BACKEND_PUBLISH_PROFILE != '' }}
+        run: |
+          missing=0
+          [ -n "$APP_NAME" ] || { echo "::error::Variable AZURE_BACKEND_APP_NAME is not set in the dev environment"; missing=1; }
+          [ -n "$API_URL" ]  || { echo "::error::Variable REACT_APP_API_URL is not set in the dev environment"; missing=1; }
+          [ "$HAS_PROFILE" = "true" ] || { echo "::error::Secret AZURE_BACKEND_PUBLISH_PROFILE is not set in the dev environment"; missing=1; }
+          exit $missing
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # Catches syntax and import errors before anything reaches Azure. The
+      # dummy secret only satisfies the import; Cosmos isn't contacted.
+      - name: Check the app loads
+        env:
+          JWT_SECRET: ci-import-check-only
+        run: |
+          python -m compileall -q .
+          python -c "import main; print('main.py imports OK')"
+
+      # Same contents as the old hand-made backend.zip: source files only.
+      # Azure installs requirements.txt during deploy
+      # (SCM_DO_BUILD_DURING_DEPLOYMENT=true). .env files are never in the
+      # checkout (gitignored), and are excluded again here just in case.
+      - name: Package
+        run: |
+          zip -r ../backend.zip . \
+            -x "__pycache__/*" "*/__pycache__/*" "*.zip" ".env*" "test_email_send.py"
+          unzip -l ../backend.zip
+
+      - name: Keep a copy of the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-${{ github.sha }}
+          path: backend.zip
+          retention-days: 30
+
+      - name: Deploy to Azure
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ vars.AZURE_BACKEND_APP_NAME }}
+          publish-profile: ${{ secrets.AZURE_BACKEND_PUBLISH_PROFILE }}
+          package: backend.zip
+
+      # The app restarts and reinstalls packages after a deploy, so allow a
+      # few minutes before declaring failure.
+      - name: Check the API is up
+        env:
+          API_URL: ${{ vars.REACT_APP_API_URL }}
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 10 "$API_URL/health" | grep -q '"ok"'; then
+              echo "API is healthy."
+              exit 0
+            fi
+            echo "Not ready yet (attempt $i/30); retrying in 10s..."
+            sleep 10
+          done
+          echo "::error::$API_URL/health did not respond with status ok after 5 minutes"
+          exit 1

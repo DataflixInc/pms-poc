@@ -34,8 +34,24 @@ export interface ProjectDetailsEntry {
 // disabledDate predicate; when the period can't be parsed (see
 // parseReviewPeriodBounds), returns "nothing disabled" rather than blocking
 // every month.
-const disableOutsideReviewPeriod = (bounds: { start: Dayjs; end: Dayjs } | null) => (current: Dayjs) =>
-  bounds ? current.isBefore(bounds.start, 'month') || current.isAfter(bounds.end, 'month') : false;
+//
+// antd calls this predicate for every panel the user can open, not just the
+// month grid: the year and decade panels (reached by clicking the year or
+// "2020-2029" header) pass a date for each year/decade cell too. Comparing
+// those at 'month' granularity would disable every year (e.g. Jan 2026 is
+// before a July 2026 start), leaving nothing clickable — so the comparison
+// granularity follows the panel being rendered.
+const disableOutsideReviewPeriod =
+  (bounds: { start: Dayjs; end: Dayjs } | null) => (current: Dayjs, info?: { type?: string }) => {
+    if (!bounds) return false;
+    const unit = info?.type === 'year' ? 'year' : 'month';
+    if (info?.type === 'decade') {
+      // A decade cell is selectable if it overlaps the review period's years.
+      const decadeStart = Math.floor(current.year() / 10) * 10;
+      return decadeStart + 9 < bounds.start.year() || decadeStart > bounds.end.year();
+    }
+    return current.isBefore(bounds.start, unit) || current.isAfter(bounds.end, unit);
+  };
 
 // Backward compatibility: submissions saved before this question grew
 // structured fields stored each project as a plain string. Both shapes are
@@ -327,6 +343,7 @@ export const ProjectDetailsField: React.FC<{
                     // out or it silently reads a different, untouched field
                     // and this never sees is_current actually flip to true.
                     const isCurrent = form.getFieldValue([String(question.question_number), field.name, 'is_current']);
+                    const startValue = form.getFieldValue([String(question.question_number), field.name, 'start_month']);
                     return isCurrent ? (
                       <div style={{ flex: '1 1 140px' }}>
                         <div
@@ -346,14 +363,30 @@ export const ProjectDetailsField: React.FC<{
                         {...field}
                         name={[field.name, 'end_month']}
                         label="End Month"
-                        rules={[{ required: true, message: 'End month is required' }]}
+                        dependencies={[[field.name, 'start_month']]}
+                        rules={[
+                          { required: true, message: 'End month is required' },
+                          {
+                            // Also covers the start month being moved after an
+                            // end month was already chosen.
+                            validator: async (_, endValue) => {
+                              const start = form.getFieldValue([String(question.question_number), field.name, 'start_month']);
+                              if (start && endValue && dayjs(endValue).isBefore(dayjs(start), 'month')) {
+                                throw new Error('End month cannot be before start month');
+                              }
+                            },
+                          },
+                        ]}
                         style={{ marginBottom: 0, flex: '1 1 140px' }}
                       >
                         <DatePicker
                           picker="month"
                           className="styled-form-input"
                           style={{ width: '100%' }}
-                          disabledDate={disabledDate}
+                          disabledDate={(current, info) =>
+                            disabledDate(current, info) ||
+                            (!!startValue && info?.type !== 'decade' && current.isBefore(dayjs(startValue), info?.type === 'year' ? 'year' : 'month'))
+                          }
                         />
                       </Form.Item>
                     );

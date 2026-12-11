@@ -1,0 +1,5 @@
+# Contains the load-test JWT secret.
+.loadtest_state.json
+results/
+.venv/
+__pycache__/

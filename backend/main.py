@@ -18,15 +18,25 @@ from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from azure.cosmos.exceptions import CosmosAccessConditionFailedError
 
 import email_service
+from api_logger import (
+    ApiLogMiddleware,
+    get_request_id,
+    install_request_id_logging,
+    log_note,
+    set_log_user,
+)
 
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s [%(request_id)s]: %(message)s"
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    format=_LOG_FORMAT,
 )
+# Adds the current request's ID to every log line (and to its archived record).
+install_request_id_logging(_LOG_FORMAT)
 logger = logging.getLogger("pms")
 
 from assesment_form import (
@@ -86,7 +96,31 @@ async def _refresh_templates_cache(request: Request, call_next):
 @app.exception_handler(Exception)
 async def _log_unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
     logger.exception("Unhandled error on %s %s", request.method, request.url.path)
-    return JSONResponse(status_code=500, content={"success": False, "message": "Internal server error"})
+    # The request ID lets a user quote it and lets us find the archived record
+    # (with traceback) for this exact failure. This response is produced outside
+    # ApiLogMiddleware, so the header is set here too.
+    request_id = get_request_id()
+    headers = {"X-Request-ID": request_id} if request_id else {}
+    # This handler runs outside CORSMiddleware, so without these a browser on
+    # another origin (the frontend) is blocked from reading the 500 at all —
+    # it would see a bare network error and never get the request ID.
+    origin = request.headers.get("origin")
+    if origin and origin in ALLOWED_ORIGINS:
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Access-Control-Expose-Headers"] = "X-Request-ID"
+        headers["Vary"] = "Origin"
+    return JSONResponse(
+        status_code=500,
+        content={"success": False, "message": "Internal server error", "request_id": request_id},
+        headers=headers or None,
+    )
+
+
+# Liveness probe for Azure / load balancers; runs no query of its own (the
+# templates-cache middleware above may still refresh once a minute). Not logged.
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
 
 
 # Comma-separated list, e.g. "https://app.example.com,https://staging.example.com".
@@ -104,7 +138,14 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
+    # Browsers hide non-standard response headers from JS unless exposed; the
+    # frontend reads this to show the request ID on errors.
+    expose_headers=["X-Request-ID"],
 )
+
+# Added last so it is the outermost middleware: it times the whole request,
+# sees CORS-wrapped responses, and stamps every response with X-Request-ID.
+app.add_middleware(ApiLogMiddleware)
 
 # The frontend never sees this value — it only ever gets an already-signed
 # token, and the browser cannot securely verify a signature anyway (see
@@ -454,6 +495,20 @@ class CreateEmployeeRequest(BaseModel):
     # manager's). None/omitted means "no manager assigned".
     manager_employee_id: Optional[str] = None
 
+    # Whitespace is normalised (ends trimmed, inner runs collapsed to one
+    # space, so "DX    205" == "DX 205") before anything is compared or
+    # stored — otherwise "E123 " passes the duplicate-ID check against "E123"
+    # (the lookup is an exact match) and creates a lookalike record.
+    @field_validator("name", "work_email", "employee_id", "designation", "department", "location", mode="before")
+    @classmethod
+    def _strip_text(cls, value):
+        return " ".join(value.split()) if isinstance(value, str) else value
+
+    @field_validator("manager_employee_id", mode="before")
+    @classmethod
+    def _strip_manager_id(cls, value):
+        return (" ".join(value.split()) or None) if isinstance(value, str) else value
+
 
 class UpdateEmployeeRequest(BaseModel):
     name: str
@@ -462,6 +517,16 @@ class UpdateEmployeeRequest(BaseModel):
     department: str = ""
     location: str = ""
     manager_employee_id: Optional[str] = None
+
+    @field_validator("name", "work_email", "designation", "department", "location", mode="before")
+    @classmethod
+    def _strip_text(cls, value):
+        return " ".join(value.split()) if isinstance(value, str) else value
+
+    @field_validator("manager_employee_id", mode="before")
+    @classmethod
+    def _strip_manager_id(cls, value):
+        return (" ".join(value.split()) or None) if isinstance(value, str) else value
 
 
 # --- Rate limiting -----------------------------------------------------------
@@ -489,6 +554,7 @@ def _enforce_rate_limit(key: str, limit: int) -> None:
     while bucket and now - bucket[0] >= _RATE_WINDOW_SECONDS:
         bucket.popleft()
     if len(bucket) >= limit:
+        log_note(f"Rate limit hit for {key}")
         retry_after = max(1, int(_RATE_WINDOW_SECONDS - (now - bucket[0])) + 1)
         raise HTTPException(
             status_code=429,
@@ -545,28 +611,38 @@ async def _get_current_user(request: Request, authorization: Optional[str]) -> D
     token = authorization.split(" ", 1)[1]
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
-    except jwt.PyJWTError:
+    except jwt.PyJWTError as exc:
+        log_note(f"Token rejected: {type(exc).__name__}")
         raise HTTPException(status_code=401, detail="Invalid or expired token")
 
     email = payload.get("email")
     if not email:
+        log_note("Token rejected: no email claim")
         raise HTTPException(status_code=401, detail="Invalid or expired token")
 
+    # Known from here on, so even a rate-limited or deleted-account call is
+    # attributed to the caller in the archived record.
+    set_log_user(email, is_hr=bool(payload.get("is_hr")), is_cdo=bool(payload.get("is_cdo")))
     _enforce_rate_limit(f"user:{email.lower()}", USER_RATE_LIMIT_PER_MINUTE)
 
     user = await _lookup_user_cached(request.app.state.users_container, email)
     if user is None:
+        log_note("Token rejected: account no longer exists")
         # Deleted from PMS since the token was issued. 401 (not 403) so the
         # frontend tries to renew — which fails for a deleted account — and
         # then sends them to the login page.
         raise HTTPException(status_code=401, detail="This account no longer has access to PMS.")
 
     designation = user.designation or ""
+    is_hr = designation in HR_DESIGNATIONS
+    is_cdo = designation == CDO_DESIGNATION
+    # Roles come from the database, not the token, so re-set with the real ones.
+    set_log_user(email, is_hr=is_hr, is_cdo=is_cdo)
     return {
         "email": email,
         "name": user.name or payload.get("name", ""),
-        "is_hr": designation in HR_DESIGNATIONS,
-        "is_cdo": designation == CDO_DESIGNATION,
+        "is_hr": is_hr,
+        "is_cdo": is_cdo,
     }
 
 
@@ -617,6 +693,12 @@ def _issue_token(
 
 
 async def _login_success(users_container, user, *, auth_method: str):
+    set_log_user(
+        user.work_email,
+        is_hr=(user.designation or "") in HR_DESIGNATIONS,
+        is_cdo=(user.designation or "") == CDO_DESIGNATION,
+    )
+    log_note(f"Login successful ({auth_method})")
     token = _issue_token(
         email=user.work_email,
         name=user.name,
@@ -657,6 +739,7 @@ def _verify_microsoft_id_token(id_token: str) -> dict:
 async def login_microsoft(payload: MicrosoftLoginRequest, request: Request):
     _enforce_rate_limit(f"login:{_client_ip(request)}", LOGIN_RATE_LIMIT_PER_MINUTE)
     if _microsoft_jwks_client is None or not AZURE_CLIENT_ID:
+        log_note("Login failed: Microsoft login is not configured")
         return {
             "success": False,
             "message": "Microsoft login is not configured on the server"
@@ -668,6 +751,7 @@ async def login_microsoft(payload: MicrosoftLoginRequest, request: Request):
         )
     except jwt.PyJWTError as exc:
         logger.warning("Rejected Microsoft ID token: %s", exc)
+        log_note(f"Login failed: Microsoft ID token rejected ({type(exc).__name__})")
         return {
             "success": False,
             "message": "Microsoft sign-in could not be verified"
@@ -684,9 +768,10 @@ async def login_microsoft(payload: MicrosoftLoginRequest, request: Request):
                 break
 
     if user is None:
+        log_note("Login failed: Microsoft account has no PMS user")
         return {
             "success": False,
-            "message": "No PMS account found for this Microsoft account"
+            "message": "Your Microsoft account does not have access to PMS. If you believe this is a mistake, please contact HR."
         }
 
     return await _login_success(users_container, user, auth_method="microsoft")
@@ -1301,6 +1386,7 @@ async def submit_form(
             )
             await delete_draft(drafts_container, template_id, target["email"], review_period_id)
             await _queue_submission_notifications(template_id, target, user, users_container, background_tasks)
+            log_note(f"Form {template_id} updated for {target['email']} (period {review_period_id})")
             return {"success": True, "message": "Form updated successfully"}
         raise HTTPException(status_code=409, detail="You have already submitted this form.")
 
@@ -1325,6 +1411,7 @@ async def submit_form(
             logger.exception("Failed to auto-approve Manager Evaluation for %s", target["email"])
 
     await _queue_submission_notifications(template_id, target, user, users_container, background_tasks)
+    log_note(f"Form {template_id} submitted for {target['email']} (period {review_period_id})")
     return {"success": True, "message": "Form submitted successfully"}
 
 
@@ -1379,6 +1466,7 @@ async def set_form_approval(
         submissions_container, template_id, target["email"], review_period_id, payload.status, user["name"],
         payload.reason,
     )
+    log_note(f"Manager Evaluation {payload.status} for {target['email']}")
 
     if payload.status == "rejected":
         # Previously silent (see REQUIREMENTS.md §13): rejecting a Manager
@@ -1777,6 +1865,7 @@ async def create_employee(payload: CreateEmployeeRequest, request: Request, auth
         assigned_employees,
     )
     _invalidate_user_cache()
+    log_note(f"Employee {payload.employee_id} created")
     return {"success": True, "message": "Employee created successfully"}
 
 
@@ -1829,6 +1918,7 @@ async def update_employee_endpoint(
     # request (on this server instance; others pick it up within
     # USER_CACHE_SECONDS).
     _invalidate_user_cache()
+    log_note(f"Employee {employee_id} updated")
     return {"success": True, "message": "Employee updated successfully"}
 
 
@@ -1857,6 +1947,7 @@ async def delete_employee_endpoint(employee_id: str, request: Request, authoriza
 
     await delete_employee(users_container, employee_id)
     _invalidate_user_cache()
+    log_note(f"Employee {employee_id} deleted")
     return {"success": True, "message": "Employee deleted successfully"}
 
 
@@ -2199,7 +2290,9 @@ async def update_form_settings(
         raise HTTPException(status_code=400, detail="The To date can't be before the From date.")
     document["fill_window_start"] = payload.fill_window_start.isoformat()
     document["fill_window_end"] = payload.fill_window_end.isoformat()
-    return _form_editor_response(await _replace_template(request, document))
+    response = _form_editor_response(await _replace_template(request, document))
+    log_note(f"Form {template_id} filling window updated")
+    return response
 
 
 @app.get("/api/hr/forms")
@@ -2256,7 +2349,9 @@ async def add_form_question(
     question["question_number"] = document["next_question_number"]
     document["next_question_number"] += 1
     document["questions"].append(question)
-    return await _save_template(request, document)
+    response = await _save_template(request, document)
+    log_note(f"Form {template_id} question {question['question_number']} added")
+    return response
 
 
 @app.put("/api/hr/forms/{template_id}/questions/{question_number}")
@@ -2297,7 +2392,9 @@ async def update_form_question(
     document["questions"] = [
         updated if q.get("question_number") == question_number else q for q in document["questions"]
     ]
-    return await _save_template(request, document)
+    response = await _save_template(request, document)
+    log_note(f"Form {template_id} question {question_number} updated")
+    return response
 
 
 @app.delete("/api/hr/forms/{template_id}/questions/{question_number}")
@@ -2318,4 +2415,6 @@ async def delete_form_question(
     # against this number stay in their submissions/drafts but are no longer
     # shown, and the number is never reused (see next_question_number).
     document["questions"] = [q for q in document["questions"] if q.get("question_number") != question_number]
-    return await _save_template(request, document)
+    response = await _save_template(request, document)
+    log_note(f"Form {template_id} question {question_number} deleted")
+    return response

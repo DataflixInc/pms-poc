@@ -1,6 +1,9 @@
 export type ServerErrorEventDetail = {
   title: string;
   message: string;
+  // The backend's X-Request-ID for the failed call. Shown to the user so they
+  // can quote it; it locates the archived server-side log record for that call.
+  requestId?: string;
 };
 
 const SERVER_ERROR_EVENT = 'pms:server-error';

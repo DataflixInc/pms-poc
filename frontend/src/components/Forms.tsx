@@ -30,7 +30,7 @@ const WINDOW_DATE_FORMAT = 'DD MMM YYYY';
 // Picker rules (update_form_settings in main.py enforces the same): From
 // can't be in a previous year (earlier months/days of this year are fine),
 // To can't be before From, and neither calendar can be navigated back
-// before the current year. Future dates/years are open.
+// before the current year; the calendars stop at the end of next year.
 const isPreviousYear = (current: dayjs.Dayjs) => current.isBefore(dayjs().startOf('year'), 'day');
 const isBeforeDate = (min: dayjs.Dayjs) => (current: dayjs.Dayjs) => current.isBefore(min, 'day');
 
@@ -393,8 +393,10 @@ const Forms: React.FC = () => {
       </div>
 
       {activeForm?.fill_window_start && activeForm.fill_window_end && (() => {
-        // Neither calendar can be navigated before the current year.
+        // Neither calendar can be navigated before the current year or past
+        // the end of next year (one future year at most).
         const minNavigableDate = dayjs().startOf('year');
+        const maxNavigableDate = dayjs().add(1, 'year').endOf('year');
         return (
           <div className="forms-fill-window">
             {/* Main line: the setting itself. */}
@@ -409,6 +411,7 @@ const Forms: React.FC = () => {
                   placeholder="From date"
                   value={windowFrom}
                   minDate={minNavigableDate}
+                  maxDate={maxNavigableDate}
                   disabledDate={isPreviousYear}
                   allowClear={false}
                   onChange={handleWindowFromChange}
@@ -425,6 +428,7 @@ const Forms: React.FC = () => {
                   placeholder="Select To date"
                   value={windowTo}
                   minDate={minNavigableDate}
+                  maxDate={maxNavigableDate}
                   // Before the From date; falls back to "previous year" until From is set.
                   disabledDate={windowFrom ? isBeforeDate(windowFrom) : isPreviousYear}
                   status={windowToCleared ? 'error' : undefined}

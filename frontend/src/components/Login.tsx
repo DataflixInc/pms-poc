@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Card, Button, Typography, notification } from 'antd';
+import { Alert, Card, Button, Typography } from 'antd';
 import { SafetyOutlined } from '@ant-design/icons';
 import { useAuth } from '../contexts/AuthContext';
+import { takeLoginError } from '../utils/loginError';
 import './Login.css';
 
 const { Title, Text } = Typography;
@@ -9,9 +10,13 @@ const { Title, Text } = Typography;
 const Login: React.FC = () => {
   const { login: microsoftLogin } = useAuth();
   const [microsoftLoading, setMicrosoftLoading] = useState(false);
+  // A reason left by a sign-in that failed before this page rendered (e.g.
+  // a Microsoft account with no PMS access), shown until the next attempt.
+  const [errorMessage, setErrorMessage] = useState<string | null>(() => takeLoginError());
 
   const handleMicrosoftLogin = async () => {
     setMicrosoftLoading(true);
+    setErrorMessage(null);
     try {
       await microsoftLogin();
       // Redirect to main page after successful login
@@ -19,10 +24,7 @@ const Login: React.FC = () => {
         window.location.href = '/dashboard';
       }, 100);
     } catch (error: any) {
-      notification.error({
-        message: 'Microsoft Login Failed',
-        description: error.message || 'Failed to initiate Microsoft login.',
-      });
+      setErrorMessage(error?.message || 'Microsoft 365 login failed. Please try again.');
       setMicrosoftLoading(false);
     }
   };
@@ -141,6 +143,16 @@ const Login: React.FC = () => {
                 Sign in with your Microsoft account
               </Text>
             </div>
+
+            {errorMessage && (
+              <Alert
+                type="error"
+                showIcon
+                message="Unable to sign in"
+                description={errorMessage}
+                style={{ marginBottom: '20px', textAlign: 'left' }}
+              />
+            )}
 
             <Button
               className="microsoft-login-btn"

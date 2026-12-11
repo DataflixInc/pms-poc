@@ -9,6 +9,7 @@ import {
   clearSessionCredentials,
   redirectToLoginAfterTimeout,
 } from '../utils/sessionTimeout';
+import { setLoginError } from '../utils/loginError';
 import { type User, type AuthState, type AuthContextType } from '../types/user';
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -40,6 +41,63 @@ const userFromClaims = (flatClaims: any): User => ({
   settings: flatClaims.settings || true,
   authMethod: flatClaims.auth_method === 'microsoft' ? 'microsoft' : 'manual'
 });
+
+const PMS_UNAVAILABLE_MESSAGE =
+  'PMS could not complete your sign-in right now. Please try again in a few minutes.';
+const PMS_NO_ACCESS_MESSAGE =
+  'Your Microsoft account does not have access to PMS. If you believe this is a mistake, please contact HR.';
+
+// A sign-in failure whose message is safe to show on the login page.
+class PmsSignInError extends Error {}
+
+// Exchanges a Microsoft ID token for a PMS token. Microsoft sign-in alone is
+// not enough: without a PMS token every API call fails, so any failure here
+// means "not signed in" — never a half-signed-in app.
+const exchangeForPmsToken = async (idToken: string): Promise<string> => {
+  let response;
+  try {
+    response = await ApiService.microsoftLogin(idToken);
+  } catch {
+    throw new PmsSignInError(PMS_UNAVAILABLE_MESSAGE);
+  }
+  if (!response.success || !response.token) {
+    // e.g. no PMS account for this Microsoft account (another company's
+    // tenant, or someone HR hasn't added yet).
+    throw new PmsSignInError(response.message || PMS_NO_ACCESS_MESSAGE);
+  }
+  if (!JWTUtils.isTokenStructurallyValid(response.token)) {
+    throw new PmsSignInError(PMS_UNAVAILABLE_MESSAGE);
+  }
+  return response.token;
+};
+
+// Stores a fresh PMS token and returns the user built from it.
+const storeSession = (token: string): User => {
+  const flatClaims = JWTUtils.getFlatClaims(token);
+  if (!flatClaims || !flatClaims.email) {
+    throw new PmsSignInError(PMS_UNAVAILABLE_MESSAGE);
+  }
+  const user = userFromClaims(flatClaims);
+  const now = Date.now().toString();
+  sessionStorage.setItem('authToken', token);
+  localStorage.setItem('authToken', token);
+  sessionStorage.setItem('manualAuthUser', JSON.stringify(user));
+  localStorage.setItem('manualAuthUser', JSON.stringify(user));
+  sessionStorage.setItem('lastActivity', now);
+  localStorage.setItem('lastActivity', now);
+  return user;
+};
+
+// After a rejected sign-in, also forget the Microsoft account so the next
+// page load doesn't silently try (and fail) again.
+const endMicrosoftSession = async (): Promise<void> => {
+  clearSessionCredentials();
+  try {
+    await MicrosoftAuthService.signOut();
+  } catch (error) {
+    console.error('Microsoft sign-out error:', error);
+  }
+};
 
 export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const location = useLocation();
@@ -259,7 +317,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                 return;
               } else {
                 // Email mismatch - clear stored data and fetch fresh token
-                console.log('🔐 Email mismatch detected. Stored:', storedTokenEmail, 'Current Microsoft:', currentMicrosoftEmail);
+                console.log('🔐 Email mismatch detected between stored session and current Microsoft account; clearing stored credentials');
                 sessionStorage.removeItem('authToken');
                 localStorage.removeItem('authToken');
                 sessionStorage.removeItem('manualAuthUser');
@@ -271,60 +329,26 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           // If no valid stored token or email mismatch, try to exchange Microsoft auth for backend token
           try {
             const idToken = await MicrosoftAuthService.getIdToken();
-            const response = await ApiService.microsoftLogin(idToken);
-            
-            if (response.success && response.token) {
-              // Verify the token
-              const isTokenValid = JWTUtils.isTokenStructurallyValid(response.token);
-              if (isTokenValid) {
-                // Extract user info from JWT token
-                const flatClaims = JWTUtils.getFlatClaims(response.token);
-                if (flatClaims && flatClaims.email) {
-                  const user = userFromClaims(flatClaims);
-                  
-                  // Store token and user
-                  sessionStorage.setItem('authToken', response.token);
-                  localStorage.setItem('authToken', response.token);
-                  sessionStorage.setItem('manualAuthUser', JSON.stringify(user));
-                  localStorage.setItem('manualAuthUser', JSON.stringify(user));
-                  
-                  const now = Date.now().toString();
-                  sessionStorage.setItem('lastActivity', now);
-                  localStorage.setItem('lastActivity', now);
-                  setAuthState({
-                    isAuthenticated: true,
-                    isLoading: false,
-                    user: user
-                  });
-                  return;
-                }
-              }
+            const user = storeSession(await exchangeForPmsToken(idToken));
+            setAuthState({
+              isAuthenticated: true,
+              isLoading: false,
+              user: user
+            });
+          } catch (signInError) {
+            // No PMS token means not signed in: show the login page with the
+            // reason, rather than an app where every call fails.
+            console.warn('PMS sign-in failed:', signInError);
+            await endMicrosoftSession();
+            if (signInError instanceof PmsSignInError) {
+              setLoginError(signInError.message);
             }
-          } catch (apiError) {
-            // If backend token exchange fails, fall back to Microsoft-only auth (APIs won't work)
-            console.warn('Backend token exchange failed, using Microsoft-only auth:', apiError);
+            setAuthState({
+              isAuthenticated: false,
+              isLoading: false,
+              user: null
+            });
           }
-          
-          // Fallback: Use Microsoft user info without backend token (APIs won't work)
-          const user: User = {
-            id: microsoftUser.id,
-            name: microsoftUser.displayName,
-            email: microsoftUser.mail || microsoftUser.userPrincipalName,
-            title: 'Microsoft User',
-            role: 'User',
-            view: true,
-            edit: false,
-            settings: false,
-            authMethod: 'microsoft'
-          };
-          const now = Date.now().toString();
-          sessionStorage.setItem('lastActivity', now);
-          localStorage.setItem('lastActivity', now);
-          setAuthState({
-            isAuthenticated: true,
-            isLoading: false,
-            user: user
-          });
         } catch (error) {
           // If we can't get the user profile, treat as not authenticated
           setAuthState({
@@ -492,87 +516,33 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   // 3. Token should only be cleared on explicit logout or session timeout
   // This allows forms opened in new tabs to access the token even after page reloads
 
+  // Throws an Error whose message the login page shows as-is.
   const login = async () => {
+    // Step 1: Authenticate with Microsoft
+    let authResult;
     try {
-      // Step 1: Authenticate with Microsoft
-      const authResult = await MicrosoftAuthService.signIn();
-
-      // Step 2: Get Microsoft user profile using the token from sign-in result
-      // This avoids calling getAccessToken() again which could fail with interaction_required
-      const microsoftUser = await MicrosoftAuthService.getUserProfile(authResult.accessToken);
-
-      // Step 3: Exchange the Microsoft ID token for a backend JWT token. The
-      // backend verifies it and picks the email itself (sign-in alias first,
-      // then mailbox address), so no email is chosen or sent from here.
-      try {
-        const response = await ApiService.microsoftLogin(authResult.idToken);
-        
-        if (!response.success || !response.token) {
-          throw new Error(response.message || response.error || 'Failed to get backend token');
-        }
-        
-        // Step 4: Sanity-check the token from the backend
-        const isTokenValid = JWTUtils.isTokenStructurallyValid(response.token);
-        if (!isTokenValid) {
-          console.error('🔐 Token invalid or expired - unexpected response from backend');
-          throw new Error('Invalid token received from backend');
-        }
-        
-        // Step 5: Extract user info from JWT token (same as manual login)
-        const flatClaims = JWTUtils.getFlatClaims(response.token);
-        if (!flatClaims || !flatClaims.email) {
-          throw new Error('Invalid token structure');
-        }
-        
-        // Backend token is the source of truth for email and role flags — it
-        // may have resolved a sign-in alias to the account's primary address.
-        const user = userFromClaims(flatClaims);
-        
-        // Step 6: Store authentication data (same as manual login)
-        sessionStorage.setItem('authToken', response.token);
-        localStorage.setItem('authToken', response.token);
-        sessionStorage.setItem('manualAuthUser', JSON.stringify(user));
-        localStorage.setItem('manualAuthUser', JSON.stringify(user));
-        sessionStorage.setItem('lastActivity', Date.now().toString());
-        localStorage.setItem('lastActivity', Date.now().toString());
-        
-        // Step 7: Update auth state
-        setAuthState({
-          isAuthenticated: true,
-          isLoading: false,
-          user: user
-        });
-        
-      } catch (apiError: any) {
-        // If backend token exchange fails, still allow Microsoft auth but APIs won't work
-        console.error('❌ Backend token exchange failed:', apiError);
-        // Fallback: Use Microsoft user info without backend token (APIs won't work)
-        const user: User = {
-          id: microsoftUser.id,
-          name: microsoftUser.displayName,
-          email: microsoftUser.mail || microsoftUser.userPrincipalName,
-          title: 'Microsoft User',
-          role: 'User',
-          view: true,
-          edit: false,
-          settings: false,
-          authMethod: 'microsoft'
-        };
-        setAuthState({
-          isAuthenticated: true,
-          isLoading: false,
-          user: user
-        });
-        // Re-throw the error so user knows APIs won't work
-        throw new Error(`Microsoft authentication succeeded but backend token exchange failed: ${apiError.message || 'Please contact administrator'}`);
-      }
+      authResult = await MicrosoftAuthService.signIn();
     } catch (error) {
-      // Re-throw with more context
-      if (error instanceof Error) {
-        throw new Error(`Microsoft 365 login failed: ${error.message}`);
-      } else {
-        throw new Error('Microsoft 365 login failed with an unknown error');
-      }
+      throw new Error(
+        `Microsoft 365 login failed: ${error instanceof Error ? error.message : 'unknown error'}`
+      );
+    }
+
+    // Step 2: Exchange the Microsoft ID token for a PMS token. The backend
+    // verifies it and picks the email itself (sign-in alias first, then
+    // mailbox address), so no email is chosen or sent from here. The PMS
+    // token is the source of truth for email and role flags.
+    try {
+      const user = storeSession(await exchangeForPmsToken(authResult.idToken));
+      setAuthState({
+        isAuthenticated: true,
+        isLoading: false,
+        user: user
+      });
+    } catch (error) {
+      console.error('PMS sign-in failed:', error);
+      await endMicrosoftSession();
+      throw error instanceof PmsSignInError ? error : new PmsSignInError(PMS_UNAVAILABLE_MESSAGE);
     }
   };
 

@@ -9,6 +9,8 @@ from azure.cosmos.aio import CosmosClient
 
 from fastapi import FastAPI
 
+from api_logger import start_log_writer, stop_log_writer
+
 USERS_CONTAINER = "users"
 SUBMISSIONS_CONTAINER = "submissions"
 TEMPLATES_CONTAINER = "templates"
@@ -89,6 +91,12 @@ async def lifespan(app: FastAPI):
     app.state.templates_cache = await _load_templates_cache(database)
     app.state.templates_loaded_at = time.monotonic()
 
+    # Archives one record per API call to blob storage (no-op unless
+    # LOG_STORAGE_* is configured). Never raises: logging must not stop startup.
+    await start_log_writer()
+
     yield
 
+    # Flush any queued API-call records before the process exits.
+    await stop_log_writer()
     await client.close()

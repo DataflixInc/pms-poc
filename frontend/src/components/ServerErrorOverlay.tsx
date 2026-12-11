@@ -56,6 +56,7 @@ export default function ServerErrorOverlay() {
 
   const title = useMemo(() => (state.visible ? state.title : ''), [state]);
   const message = useMemo(() => (state.visible ? state.message : ''), [state]);
+  const requestId = state.visible ? state.requestId : undefined;
 
   if (!state.visible) return null;
 
@@ -69,6 +70,11 @@ export default function ServerErrorOverlay() {
           subTitle={
             <>
               {message}
+              {requestId && (
+                <div style={{ marginTop: 12, fontSize: 12, opacity: 0.7 }}>
+                  Reference ID: <span style={{ userSelect: 'all', fontFamily: 'monospace' }}>{requestId}</span>
+                </div>
+              )}
             </>
           }
           extra={

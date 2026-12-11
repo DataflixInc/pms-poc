@@ -1,6 +1,7 @@
 import { emitServerError } from './serverErrorBus';
 import { MicrosoftAuthService } from './authService';
 import { redirectToLoginAfterTimeout } from '../utils/sessionTimeout';
+import { setLoginError } from '../utils/loginError';
 
 // API Service for backend endpoints used by Login, Dashboard, and Self-Assessment
 // Centralized API management with proper error handling and token management
@@ -356,6 +357,11 @@ class ApiService {
           const idToken = await MicrosoftAuthService.getIdToken(true);
           const response = await this.microsoftLogin(idToken);
           if (!response.success || !response.token) {
+            // e.g. the account was removed from PMS mid-session: the login
+            // page shows why once the 401 sends the user there.
+            if (response.message) {
+              setLoginError(response.message);
+            }
             return false;
           }
           sessionStorage.setItem('authToken', response.token);
@@ -433,7 +439,11 @@ class ApiService {
             }
 
             if (method === 'GET') {
-              emitServerError({ title: DEFAULT_500_TITLE, message: DEFAULT_500_MESSAGE });
+              emitServerError({
+                title: DEFAULT_500_TITLE,
+                message: DEFAULT_500_MESSAGE,
+                requestId: response.headers.get('X-Request-ID') || undefined,
+              });
             }
 
             const apiErr: ApiError = {
@@ -470,16 +480,20 @@ class ApiService {
         const isInternalAPIError =
           response.status === 500 && backendMessage.includes('Internal API error');
 
+        // Matches the server-side log record for this exact call.
+        const requestId = response.headers.get('X-Request-ID') || data.request_id || undefined;
+
         if (response.status >= 500 && !isInternalAPIError) {
           console.error('API Error:', {
             endpoint,
             status: response.status,
-            message: errorMessage
+            message: errorMessage,
+            requestId
           });
         }
 
         if (response.status === 500 && method === 'GET') {
-          emitServerError({ title: DEFAULT_500_TITLE, message: DEFAULT_500_MESSAGE });
+          emitServerError({ title: DEFAULT_500_TITLE, message: DEFAULT_500_MESSAGE, requestId });
         }
 
         const error: ApiError = {

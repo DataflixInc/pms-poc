@@ -120,7 +120,7 @@ const Employees: React.FC = () => {
         await ApiService.updateEmployee(editingEmployee.employee_id!, values);
         message.success('Employee updated');
       } else {
-        await ApiService.createEmployee(values.employee_id!, values);
+        await ApiService.createEmployee(values.employee_id!.trim(), values);
         message.success('Employee created');
       }
       closeModal();
@@ -357,7 +357,7 @@ const Employees: React.FC = () => {
                 <Form.Item
                   name="employee_id"
                   label="Employee ID"
-                  rules={[{ required: true, message: 'Employee ID is required' }]}
+                  rules={[{ required: true, whitespace: true, message: 'Employee ID is required' }]}
                 >
                   <Input />
                 </Form.Item>

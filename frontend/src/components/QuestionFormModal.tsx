@@ -95,6 +95,27 @@ export interface QuestionFormModalProps {
 // the ones the app finds by their exact wording) can only be moved: their
 // text, type, required flag, and type-specific settings are locked here and
 // preserved as stored by the backend.
+// Position box: digits only, clamped to `max` on every keystroke. antd's
+// InputNumber can't do this — it leaves whatever was typed on screen until the
+// field loses focus — so this is a plain Input that Form.Item drives with a
+// numeric value (undefined when blank, e.g. "add at the end").
+const PositionInput: React.FC<{ value?: number; onChange?: (value?: number) => void; max: number }> = ({
+  value,
+  onChange,
+  max,
+}) => (
+  <Input
+    inputMode="numeric"
+    style={{ width: '100%' }}
+    value={value === undefined || value === null ? '' : String(value)}
+    onChange={(e) => {
+      const digits = e.target.value.replace(/\D/g, '');
+      onChange?.(digits === '' ? undefined : Math.min(Math.max(Number(digits), 1), max));
+    }}
+  />
+);
+
+
 const QuestionFormModal: React.FC<QuestionFormModalProps> = ({
   open,
   templateId,
@@ -424,7 +445,7 @@ const QuestionFormModal: React.FC<QuestionFormModalProps> = ({
                 },
               ]}
             >
-              <InputNumber style={{ width: '100%' }} min={1} max={maxPosition} precision={0} />
+              <PositionInput max={maxPosition} />
             </Form.Item>
           </Col>
         </Row>

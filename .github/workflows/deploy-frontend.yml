@@ -1,0 +1,134 @@
+# Builds and deploys the React frontend (frontend/) to the dev App Service.
+# Runs on every push to main that touches frontend/, or manually from the
+# Actions tab. All app-specific values, including the REACT_APP_* values
+# baked into the build, come from the GitHub "dev" environment — see
+# DEPLOYMENT.md. The local frontend/.env is never used.
+name: Deploy frontend (dev)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/deploy-frontend.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two frontend deploys at once; a newer push waits for the current one.
+concurrency:
+  group: deploy-frontend-dev
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: dev
+      url: ${{ vars.REACT_APP_REDIRECT_URI }}
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      REACT_APP_API_URL: ${{ vars.REACT_APP_API_URL }}
+      REACT_APP_AZURE_CLIENT_ID: ${{ vars.REACT_APP_AZURE_CLIENT_ID }}
+      REACT_APP_AZURE_TENANT_ID: ${{ vars.REACT_APP_AZURE_TENANT_ID }}
+      REACT_APP_REDIRECT_URI: ${{ vars.REACT_APP_REDIRECT_URI }}
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      # Fails fast on a missing value, and refuses to build anything that
+      # points at localhost — the mistake a hand-made build can make.
+      - name: Check required settings
+        env:
+          APP_NAME: ${{ vars.AZURE_FRONTEND_APP_NAME }}
+          HAS_PROFILE: ${{ secrets.AZURE_FRONTEND_PUBLISH_PROFILE != '' }}
+        run: |
+          missing=0
+          for name in REACT_APP_API_URL REACT_APP_AZURE_CLIENT_ID REACT_APP_AZURE_TENANT_ID REACT_APP_REDIRECT_URI; do
+            [ -n "${!name}" ] || { echo "::error::Variable $name is not set in the dev environment"; missing=1; }
+          done
+          [ -n "$APP_NAME" ] || { echo "::error::Variable AZURE_FRONTEND_APP_NAME is not set in the dev environment"; missing=1; }
+          [ "$HAS_PROFILE" = "true" ] || { echo "::error::Secret AZURE_FRONTEND_PUBLISH_PROFILE is not set in the dev environment"; missing=1; }
+          for name in REACT_APP_API_URL REACT_APP_REDIRECT_URI; do
+            value="${!name}"
+            case "$value" in
+              https://*) ;;
+              *) echo "::error::$name must start with https:// (got: $value)"; missing=1 ;;
+            esac
+            case "$value" in
+              *localhost*|*127.0.0.1*) echo "::error::$name points at localhost: $value"; missing=1 ;;
+            esac
+          done
+          exit $missing
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check
+        run: npx tsc --noEmit -p .
+
+      # CI=false: same as the local build, where lint warnings don't fail it.
+      - name: Build
+        env:
+          CI: "false"
+        run: npm run build
+
+      # Confirms the dev API address really made it into the bundle.
+      - name: Check the build points at the dev API
+        run: |
+          if grep -rqF "$REACT_APP_API_URL" build/static/js/; then
+            echo "Build uses $REACT_APP_API_URL"
+          else
+            echo "::error::Built JavaScript does not contain $REACT_APP_API_URL"
+            exit 1
+          fi
+
+      # Same contents as the old hand-made frontend.zip: build/ + server.js.
+      # server.js uses only Node built-ins, so no node_modules is shipped.
+      - name: Package
+        run: |
+          zip -r ../frontend.zip build server.js
+          unzip -l ../frontend.zip | tail -n 3
+
+      - name: Keep a copy of the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-${{ github.sha }}
+          path: frontend.zip
+          retention-days: 30
+
+      - name: Deploy to Azure
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ vars.AZURE_FRONTEND_APP_NAME }}
+          publish-profile: ${{ secrets.AZURE_FRONTEND_PUBLISH_PROFILE }}
+          package: frontend.zip
+
+      # Checks the new build is what's being served: the page loads and its
+      # main script (unique per build) is reachable.
+      - name: Check the site is up
+        run: |
+          site="${REACT_APP_REDIRECT_URI%/}"
+          main_js=$(node -p "require('./build/asset-manifest.json').files['main.js']")
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 10 "$site/" | grep -qi "<div id=\"root\"" \
+               && curl -fsS --max-time 10 -o /dev/null "$site$main_js"; then
+              echo "Site is up and serving this build ($main_js)."
+              exit 0
+            fi
+            echo "Not ready yet (attempt $i/30); retrying in 10s..."
+            sleep 10
+          done
+          echo "::error::$site did not serve this build after 5 minutes"
+          exit 1
